@@ -13,6 +13,7 @@ import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -20,6 +21,8 @@ import java.util.Map;
 /** 车来了 H5 网关的最小客户端。对应 packages/protocol/src/client.ts。 */
 public class Api {
     public static final String BASE = "https://web.chelaile.net.cn";
+    /** goocity 接口所在域名；web 域名不提供 /goocity/*。 */
+    public static final String API_BASE = "https://api.chelaile.net.cn";
     private static final String AES_KEY = "422556651C7F7B2B5C266EED06068230";
     private static final String UA = "Mozilla/5.0 (Linux; Android 13; PKM110) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/116.0.0.0 Mobile Safari/537.36";
     private static final String SIGN_SALT = "qwihrnbtmj";
@@ -130,10 +133,14 @@ public class Api {
     }
 
     private JSONObject getJson(String path, Map<String, String> params, boolean signed) throws Exception {
+        return getJsonFrom(BASE, path, params, signed);
+    }
+
+    private JSONObject getJsonFrom(String base, String path, Map<String, String> params, boolean signed) throws Exception {
         if (signed) {
             params.put("cryptoSign", cryptoSign(params));
         }
-        String url = BASE + path + "?" + query(params);
+        String url = base + path + "?" + query(params);
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(url).openConnection();
@@ -142,7 +149,7 @@ public class Api {
             conn.setRequestMethod("GET");
             conn.setRequestProperty("User-Agent", UA);
             conn.setRequestProperty("Accept", "application/json, text/plain, */*");
-            conn.setRequestProperty("Referer", BASE + "/");
+            conn.setRequestProperty("Referer", base + "/");
             conn.setRequestProperty("Connection", "close");
             int code = conn.getResponseCode();
             InputStream stream = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
@@ -190,21 +197,60 @@ public class Api {
         }
     }
 
-    /** 城市列表（走老 App 的 cdatasource 接口，不带 H5 公共参数）。 */
+    /**
+     * 城市列表：合并 goocity /city/moreCities（494 城，含天津/广州/深圳等 6 城）
+     * 与旧 /cdatasource/citylist allRealtimeCity（500 城，含 12 个仅旧接口有的城市）。
+     * 同一 cityId 以 moreCities 为准；旧接口 hot 语义相反，旧来源独有项 hot 置 false；
+     * 任一来源失败时退化为另一个来源；结果按 hot 降序。
+     */
     public List<Models.City> cities() throws Exception {
-        Map<String, String> p = new LinkedHashMap<>();
-        p.put("type", "all");
-        p.put("s", "android");
-        p.put("v", "3.80.0");
-        p.put("src", "webapp_default");
-        JSONObject data = getJson("/cdatasource/citylist", p, false);
-        List<Models.City> out = new ArrayList<>();
-        if (data != null) {
-            JSONArray arr = data.optJSONArray("allRealtimeCity");
-            if (arr != null) {
-                for (int i = 0; i < arr.length(); i++) out.add(Models.City.from(arr.optJSONObject(i)));
+        Map<String, Models.City> merged = new LinkedHashMap<>();
+        Exception firstError = null;
+        try {
+            Map<String, String> p = new LinkedHashMap<>();
+            p.put("s", "android");
+            p.put("v", "7.6.8");
+            p.put("vc", "436");
+            p.put("src", "webapp_default");
+            JSONObject data = getJsonFrom(API_BASE, "/goocity/city/moreCities", p, false);
+            if (data != null) {
+                JSONArray arr = data.optJSONArray("cities");
+                if (arr != null) {
+                    for (int i = 0; i < arr.length(); i++) {
+                        Models.City c = Models.City.from(arr.optJSONObject(i));
+                        if (!c.cityId.isEmpty() && !c.cityName.isEmpty()) merged.put(c.cityId, c);
+                    }
+                }
             }
+        } catch (Exception e) {
+            firstError = e;
         }
+        try {
+            Map<String, String> p = new LinkedHashMap<>();
+            p.put("type", "all");
+            p.put("s", "android");
+            p.put("v", "3.80.0");
+            p.put("src", "webapp_default");
+            JSONObject data = getJson("/cdatasource/citylist", p, false);
+            if (data != null) {
+                JSONArray arr = data.optJSONArray("allRealtimeCity");
+                if (arr != null) {
+                    for (int i = 0; i < arr.length(); i++) {
+                        Models.City c = Models.City.from(arr.optJSONObject(i));
+                        if (!c.cityId.isEmpty() && !c.cityName.isEmpty() && !merged.containsKey(c.cityId)) {
+                            // 旧接口 hot 语义相反（491/500 为 1，9 个热门反而为 0），仅 moreCities 的 hot 可用
+                            c.hot = false;
+                            merged.put(c.cityId, c);
+                        }
+                    }
+                }
+            }
+        } catch (Exception e) {
+            if (firstError == null) firstError = e;
+        }
+        if (merged.isEmpty() && firstError != null) throw firstError;
+        List<Models.City> out = new ArrayList<>(merged.values());
+        Collections.sort(out, (a, b) -> Boolean.compare(b.hot, a.hot));
         return out;
     }
 

@@ -4,12 +4,12 @@
 > 目标应用为「车来了」Android 7.6.8（com.ygkj.chelaile.standard，versionCode 436），本项目与之无官方关联。
 
 - **包名**：org.chelaileopen.app
-- **版本**：0.3.0（versionCode 5）
+- **版本**：0.3.1（versionCode 6）
 - **最低系统**：Android 7.0（API 24）
 - **编译/目标**：API 34
 - **语言**：Java 11（无 Kotlin、无 AndroidX、无第三方依赖）
-- **构建产物**：apps/android/build/chelaile-open-0.3.0.apk（约 81 KB）
-- **仓库发布 APK**：release/chelaile-open-0.3.0.apk
+- **构建产物**：apps/android/build/chelaile-open-0.3.1.apk（约 82 KB）
+- **仓库发布 APK**：release/chelaile-open-0.3.1.apk
 
 ## 1. 功能
 
@@ -30,7 +30,7 @@
 | 收藏 | 本机 SharedPreferences，关注页进入自动刷新，长按取消 |
 | 上下车提醒 | 前台服务每 20 秒轮询；点时间轴任一站点设置“上车/提前 N 站/下车”提醒，通知带停止按钮 |
 | 历史到站 | 本机 SQLite 记录车辆跨站时刻，按 30 分钟桶展示平均值与样本数，明确标注“本机记录” |
-| 城市切换 | 499 个城市，支持拼音/中文搜索、热门城市、GPS 反查 |
+| 城市切换 | 506 个城市，支持拼音/中文搜索、热门城市、GPS 反查 |
 | 原生 UI | 深色/亮色主题、底部四 Tab（附近/搜索/关注/设置）、无广告、无账号、无统计 |
 
 截图见 docs/screenshots：
@@ -70,9 +70,9 @@ build-tools;34.0.0 的 d8 8.2.2 对匿名内部类存在已知崩溃（NullPoint
     export ANDROID_SDK_ROOT=$HOME/android-sdk
     cd apps/android
     ./build.sh
-    # 输出 build/chelaile-open-0.3.0.apk
+    # 输出 build/chelaile-open-0.3.1.apk
 
-    adb install -r build/chelaile-open-0.3.0.apk
+    adb install -r build/chelaile-open-0.3.1.apk
     adb shell am start -n org.chelaileopen.app/.MainActivity
 
 构建脚本的执行链：
@@ -128,13 +128,13 @@ build-tools;34.0.0 的 d8 8.2.2 对匿名内部类存在已知崩溃（NullPoint
 
 ## 4. 协议客户端
 
-core/Api.java 同时使用两套公共参数：H5 参数负责需要 AES 解密的线路/站点详情，App 参数负责明文实时车辆接口。两者请求同一个网关，响应外壳一致。
+core/Api.java 同时使用两套公共参数：H5 参数负责需要 AES 解密的线路/站点详情，App 参数负责明文实时车辆接口。线路/站点请求同一网页网关，城市主列表额外使用 goocity 域名 `https://api.chelaile.net.cn`（web 域名不提供 `/goocity/*`），响应外壳一致。
 
-- **网关**：https://web.chelaile.net.cn
-- **请求头**：Android Chrome UA、Referer: https://web.chelaile.net.cn/、Connection: close
+- **网关**：web 接口用 https://web.chelaile.net.cn；城市主列表 goocity 用 https://api.chelaile.net.cn
+- **请求头**：Android Chrome UA、Referer: 跟随请求域名、Connection: close
 - **H5 参数**：s=h5、v=9.1.2、vc=1、src=wechat_shaoguan、sign=1、userId/h5Id、cityId、geo_lat/geo_lng、lat/lng、gpstype=wgs
 - **App 参数**：s=android、v=7.6.8、vc=436、src=android、sign=1、userId/h5Id、cityId、geo_lat/geo_lng、lat/lng、gpstype=wgs
-- **响应壳**：\*\*YGKJ{...}YGKJ##；jsonr.status 00 成功、01 无数据（不抛异常）；城市列表等少数接口直接返回 {"data": ...}，客户端做了回退
+- **响应壳**：\*\*YGKJ{...}YGKJ##；jsonr.status 00 成功、01 无数据（不抛异常）；`moreCities` 为 jsonr 包裹，旧 citylist 及少数接口直接返回 {"data": ...}，客户端做了回退
 - **H5 加密**：data.encryptResult 为 AES-256-ECB/PKCS#7 的 Base64 密文，密钥为 32 字节 ASCII 常量
 - **签名**：cryptoSign 为有序 k=v&... + 盐的 MD5；当前服务端不校验，但按原协议发送
 - **App 密文**：App 参数请求 encryptedLineDetail 会返回另一种密文（非 H5 AES-ECB），当前未解；因此不走这条路，改用 H5 静态详情 + App 明文 timeTable 合并
@@ -143,7 +143,7 @@ core/Api.java 同时使用两套公共参数：H5 参数负责需要 AES 解密�
 
 | 方法 | 端点 | 参数与用途 |
 | --- | --- | --- |
-| cities() | /cdatasource/citylist | 旧 App 参数，499 城市 |
+| cities() | `api.chelaile.net.cn/goocity/city/moreCities` + `/cdatasource/citylist` | 两来源并行合并（moreCities 优先，hot 降序），506 城市；单源失败自动降级 |
 | locateCity() | /cdatasource/citylist?type=gpsRealtimeCity | 旧 App 参数，GPS 反查城市名 |
 | cityLines() | /api/bus/cityLineList | App 参数，整城线路表（本地搜索） |
 | lineRoute() | /api/bus/line!lineRoute.action | App 参数，站序 + 轨迹（BD-09） |

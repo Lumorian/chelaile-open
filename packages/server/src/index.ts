@@ -16,6 +16,7 @@ const HOST = process.env.HOST ?? "127.0.0.1";
 
 const client = new ChelaileClient({
   baseUrl: process.env.CHELAILE_BASE_URL ?? undefined,
+  apiBaseUrl: process.env.CHELAILE_API_BASE_URL ?? undefined,
   timeoutMs: 12000
 });
 
@@ -77,7 +78,10 @@ class BadRequest extends Error {}
 /** API 路由表：路径 → 处理函数。返回值直接序列化为 {ok:true,data,...}。 */
 async function handleApi(path: string, url: URL) {
   if (path === "/api/health") {
-    return { ok: true, data: { status: "ok", upstream: client.baseUrl, time: new Date().toISOString() } };
+    return {
+      ok: true,
+      data: { status: "ok", upstream: client.baseUrl, upstreamApi: client.apiBaseUrl, time: new Date().toISOString() }
+    };
   }
   if (path === "/api/cities") {
     return { ok: true, ...(await routes.getCities(ctx)) };
@@ -208,7 +212,7 @@ class HttpErrorLike extends Error {
 
 server.listen(PORT, HOST, () => {
   console.log(`车来了开放版服务已启动: http://${HOST}:${PORT}`);
-  console.log(`上游接口: ${client.baseUrl}`);
+  console.log(`上游接口: ${client.baseUrl} / ${client.apiBaseUrl}`);
   if (!existsSync(WEB_DIST)) console.log("（未找到 apps/web/dist，仅提供 /api）");
 });
 

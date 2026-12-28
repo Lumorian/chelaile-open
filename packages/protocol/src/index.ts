@@ -1,5 +1,6 @@
 export * from "./types.ts";
 export * from "./config.ts";
+export * from "./cities.ts";
 export * from "./envelope.ts";
 export * from "./models.ts";
 export { aesEcbDecrypt } from "./aes.ts";

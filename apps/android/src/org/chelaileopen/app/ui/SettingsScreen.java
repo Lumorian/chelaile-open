@@ -108,7 +108,7 @@ public class SettingsScreen extends Screen {
 
         LinearLayout about = Ui.card(host);
         about.addView(Ui.text(host, "关于", 15, Ui.TEXT, true));
-        TextView body = Ui.text(host, "车来了 Open 0.3.0\n"
+        TextView body = Ui.text(host, "车来了 Open 0.3.1\n"
                 + "一个开源的公交到站客户端，复刻自车来了 Android 版 7.6.8 的公开 H5 接口。\n\n"
                 + "· 数据来源：web.chelaile.net.cn 的公开接口，版权归原公司所有\n"
                 + "· 本项目仅用于学习与研究，不与官方关联，请勿商用\n"
@@ -119,7 +119,7 @@ public class SettingsScreen extends Screen {
         about.addView(body, blp);
         root.addView(about);
 
-        TextView version = Ui.text(host, "version 0.3.0 · build 5", 11, Ui.FAINT, false);
+        TextView version = Ui.text(host, "version 0.3.1 · build 6", 11, Ui.FAINT, false);
         version.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams vlp = Ui.matchWrap();
         vlp.topMargin = Ui.dp(host, 16);

@@ -39,6 +39,7 @@ public final class Models {
         public String cityName = "";
         public String pinyin = "";
         public boolean hot;
+        public boolean supportSubway;
 
         public static City from(JSONObject o) {
             City c = new City();
@@ -46,6 +47,7 @@ public final class Models {
             c.cityName = str(o, "cityName");
             c.pinyin = str(o, "pinyin");
             c.hot = i(o, "hot", 0) == 1;
+            c.supportSubway = i(o, "supTBS", i(o, "supportSubway", 0)) == 1;
             return c;
         }
     }

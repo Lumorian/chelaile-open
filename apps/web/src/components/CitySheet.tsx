@@ -8,10 +8,8 @@ export function CitySheet({ open, onClose }: { open: boolean; onClose: () => voi
   const [keyword, setKeyword] = useState("");
   const list = useMemo(() => {
     const kw = keyword.trim().toLowerCase();
-    const rows = kw
-      ? cities.filter((c) => c.cityName.includes(kw) || c.pinyin.toLowerCase().includes(kw))
-      : cities.slice(0, 60);
-    return rows;
+    if (!kw) return cities;
+    return cities.filter((c) => c.cityName.includes(kw) || c.pinyin.toLowerCase().includes(kw));
   }, [cities, keyword]);
 
   if (!open) return null;
@@ -33,13 +31,13 @@ export function CitySheet({ open, onClose }: { open: boolean; onClose: () => voi
           {list.map((c) => (
             <button
               key={c.cityId}
-              className="city-item"
+              className={c.hot ? "city-item hot" : "city-item"}
               onClick={() => {
                 setCity(c);
                 onClose();
               }}
             >
-              <span className={c.hot ? "hot" : ""}>{c.cityName}</span>
+              <span>{c.cityName}</span>
               <span style={{ color: "var(--text-tertiary)", fontSize: 12 }}>
                 {c.cityId === city?.cityId ? "当前" : c.supportSubway ? "地铁" : ""}
               </span>

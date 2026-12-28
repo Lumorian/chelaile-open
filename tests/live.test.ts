@@ -12,12 +12,27 @@ import { ChelaileClient } from "../packages/protocol/src/index.ts";
 const enabled = process.env.CHELAILE_LIVE === "1";
 const client = new ChelaileClient({ cityId: "241" });
 
-test("城市列表：包含韶关，且能按名称反查", { skip: !enabled }, async () => {
+test("城市列表：合并两个来源，包含韶关/天津/广州/深圳且无重复", { skip: !enabled }, async () => {
   const cities = await client.listCities();
-  assert.ok(cities.length > 400, "城市数量 " + cities.length);
-  const shaoguan = cities.find((c) => c.cityName === "韶关");
-  assert.ok(shaoguan, "未找到韶关");
-  assert.equal(shaoguan.cityId, "241");
+  assert.ok(cities.length >= 500, "城市数量 " + cities.length);
+  const byName = new Map(cities.map((c) => [c.cityName, c]));
+  const expected: Array<[string, string]> = [
+    ["韶关", "241"],
+    ["天津", "006"],
+    ["广州", "040"],
+    ["深圳", "014"],
+    ["厦门", "036"],
+    ["兰州", "017"],
+    ["洛阳", "101"],
+    ["台北", "080"],
+    ["万荣", "244"]
+  ];
+  for (const [name, cityId] of expected) {
+    const city = byName.get(name);
+    assert.ok(city, "未找到 " + name);
+    assert.equal(city.cityId, cityId);
+  }
+  assert.equal(new Set(cities.map((c) => c.cityId)).size, cities.length, "城市列表存在重复 cityId");
 });
 
 test("线路检索：韶关 38 路双向都在", { skip: !enabled }, async () => {

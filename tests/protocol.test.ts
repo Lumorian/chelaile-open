@@ -19,6 +19,7 @@ import {
   formatDistance,
   lineTitle,
   md5Hex,
+  mergeCityLists,
   operationWindow,
   stripWrapper,
   summarize,
@@ -29,6 +30,8 @@ import {
   outOfChina,
   stationToWgs,
   wgs84ToGcj02,
+  ChelaileClient,
+  type City,
   type NearLine
 } from "../packages/protocol/src/index.ts";
 
@@ -97,6 +100,75 @@ test("base64：自实现解码与 Buffer 一致", () => {
   for (const sample of ["", "a", "ab", "abc", "hello world", "车来了"]) {
     const buf = Buffer.from(sample, "utf8");
     assert.deepEqual(Buffer.from(base64ToBytes(buf.toString("base64"))), buf);
+  }
+});
+
+test("models：城市列表合并保留 moreCities 与旧 citylist 的并集", () => {
+  const goocity = [
+    { cityId: "027", cityName: "北京", pinyin: "BeiJing", cityVersion: 2, hot: 1, supTBS: 1 },
+    { cityId: "006", cityName: "天津", pinyin: "TianJin", cityVersion: 0, hot: 1, supTBS: 1 },
+    { cityId: "040", cityName: "广州", pinyin: "GuangZhou", cityVersion: 0, hot: 1, supTBS: 0 }
+  ];
+  const legacy: City[] = [
+    { cityId: "027", cityName: "北京", pinyin: "BeiJing", cityVersion: 2, hot: 0, supportSubway: 1 },
+    { cityId: "241", cityName: "韶关", pinyin: "shaoGuan", cityVersion: 20260101, hot: 0, supportSubway: 0 },
+    // 旧接口 hot 语义与 moreCities 不同（实测旧接口多数为 1），合并时归 0
+    { cityId: "244", cityName: "万荣", pinyin: "wanrong", cityVersion: 20260101, hot: 1, supportSubway: 0 }
+  ];
+  const merged = mergeCityLists(goocity, legacy);
+  assert.deepEqual(merged.map((c) => c.cityId), ["027", "006", "040", "241", "244"]);
+  assert.equal(merged.length, 5);
+  const tianjin = merged.find((c) => c.cityName === "天津");
+  assert.ok(tianjin, "合并后应包含天津");
+  assert.equal(tianjin.cityId, "006");
+  assert.equal(tianjin.hot, 1);
+  assert.equal(tianjin.supportSubway, 1);
+  assert.equal(merged.find((c) => c.cityId === "244")?.hot, 0);
+  // 同一 cityId 以 moreCities 为准（hot=1，而不是旧列表的 hot=0）
+  assert.equal(merged.find((c) => c.cityId === "027")?.hot, 1);
+});
+
+test("client.listCities：并行请求两个来源并合并，单源失败可降级", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls: string[] = [];
+  const mockFetch = async (input: string | URL | Request) => {
+    const url = String(input);
+    calls.push(url);
+    if (url.startsWith("https://api.chelaile.net.cn/goocity/city/moreCities?")) {
+      return new Response(
+        '**YGKJ{"jsonr":{"status":"00","data":{"cities":[{"cityId":"006","cityName":"天津","pinyin":"TianJin","cityVersion":0,"hot":1,"supTBS":1}]}}}YGKJ##',
+        { status: 200 }
+      );
+    }
+    if (url.startsWith("https://web.chelaile.net.cn/cdatasource/citylist?")) {
+      return new Response(
+        JSON.stringify({
+          data: { allRealtimeCity: [{ cityId: "241", cityName: "韶关", pinyin: "shaoGuan", cityVersion: 20260101, hot: 0, supportSubway: 0 }] }
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response("not found", { status: 404 });
+  };
+  globalThis.fetch = mockFetch as typeof fetch;
+  try {
+    const client = new ChelaileClient({ retries: 0, timeoutMs: 2000 });
+    const cities = await client.listCities();
+    assert.deepEqual(cities.map((c) => c.cityId), ["006", "241"]);
+    assert.equal(cities[0].cityName, "天津");
+    assert.equal(cities[0].supportSubway, 1);
+    assert.equal(calls.length, 2);
+
+    // moreCities 源失败：旧接口仍能返回列表
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.startsWith("https://api.chelaile.net.cn/")) return new Response("boom", { status: 500 });
+      return mockFetch(input);
+    }) as typeof fetch;
+    const fallback = await client.listCities();
+    assert.deepEqual(fallback.map((c) => c.cityId), ["241"]);
+  } finally {
+    globalThis.fetch = originalFetch;
   }
 });
 

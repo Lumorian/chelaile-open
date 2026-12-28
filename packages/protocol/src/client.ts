@@ -1,8 +1,17 @@
-import { AES_KEY, CITY_PARAMS, DEFAULT_BASE_URL, H5_PARAMS, SIGN_SALT } from "./config.ts";
+import {
+  AES_KEY,
+  CITY_PARAMS,
+  DEFAULT_API_BASE_URL,
+  DEFAULT_BASE_URL,
+  GOOCITY_CITY_PARAMS,
+  H5_PARAMS,
+  SIGN_SALT
+} from "./config.ts";
 import { aesEcbDecrypt } from "./aes.ts";
 import { stripWrapper } from "./envelope.ts";
 import { getText, type RequestOptions } from "./http.ts";
 import { md5Hex } from "./md5.ts";
+import { mergeCityLists, type GoocityCity } from "./cities.ts";
 import type {
   City,
   LineDetailData,
@@ -15,6 +24,8 @@ import type {
 
 export interface ClientOptions {
   baseUrl?: string;
+  /** goocity 接口（城市主列表）所在域名，默认 https://api.chelaile.net.cn。 */
+  apiBaseUrl?: string;
   timeoutMs?: number;
   retries?: number;
   /** 设备/浏览器标识，H5 端用来区分收藏等，随机即可。 */
@@ -83,6 +94,7 @@ export function cryptoSign(params: Record<string, string | number | undefined>):
 
 export class ChelaileClient {
   readonly baseUrl: string;
+  readonly apiBaseUrl: string;
   readonly userId: string;
   cityId: string;
   geo: GeoPoint;
@@ -90,6 +102,7 @@ export class ChelaileClient {
 
   constructor(options: ClientOptions = {}) {
     this.baseUrl = (options.baseUrl ?? DEFAULT_BASE_URL).replace(/\/$/, "");
+    this.apiBaseUrl = (options.apiBaseUrl ?? DEFAULT_API_BASE_URL).replace(/\/$/, "");
     this.userId = options.userId ?? randomUserId();
     this.cityId = options.cityId ?? "241";
     this.geo = { lat: options.lat ?? 24.813761, lng: options.lng ?? 113.591965 };
@@ -108,12 +121,44 @@ export class ChelaileClient {
     this.geo = geo;
   }
 
-  /** 城市列表（499 个实时公交城市）。 */
+  /**
+   * 城市列表（506 个实时公交城市）。
+   *
+   * 合并两个来源：
+   * - goocity /city/moreCities（494 城，含天津/广州/深圳等旧接口缺失的 6 城）；
+   * - 旧 /cdatasource/citylist?type=all 的 allRealtimeCity（500 城，含 12 个仅旧接口有的城市）。
+   * 任一来源失败时自动退化为另一个来源的列表。
+   */
   async listCities(): Promise<City[]> {
+    const [more, legacy] = await Promise.allSettled([this.listGoocityCities(), this.listLegacyCities()]);
+    if (more.status === "rejected" && legacy.status === "rejected") throw more.reason;
+    return mergeCityLists(
+      more.status === "fulfilled" ? more.value : [],
+      legacy.status === "fulfilled" ? legacy.value : []
+    );
+  }
+
+  private async listLegacyCities(): Promise<City[]> {
     const q = new URLSearchParams({ type: "all", ...CITY_PARAMS });
     const text = await getText(this.baseUrl + "/cdatasource/citylist?" + q.toString(), this.opts);
     const json = JSON.parse(stripWrapper(text)) as { data?: { allRealtimeCity?: City[] } };
     return json.data?.allRealtimeCity ?? [];
+  }
+
+  private async listGoocityCities(): Promise<GoocityCity[]> {
+    const q = new URLSearchParams({ ...GOOCITY_CITY_PARAMS });
+    const text = await getText(this.apiBaseUrl + "/goocity/city/moreCities?" + q.toString(), {
+      ...this.opts,
+      baseUrl: this.apiBaseUrl
+    });
+    const json = JSON.parse(stripWrapper(text)) as {
+      jsonr?: { status?: string; errmsg?: string | null; data?: { cities?: GoocityCity[] } };
+    };
+    const status = json.jsonr?.status;
+    if (status && status !== "00") {
+      throw new ApiError(status, "/goocity/city/moreCities", json.jsonr?.errmsg ?? "接口返回非 00 状态");
+    }
+    return json.jsonr?.data?.cities ?? [];
   }
 
   /** 根据坐标反查城市名（接口只返回名字，需再与城市列表匹配取 cityId）。 */

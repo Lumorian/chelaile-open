@@ -17,7 +17,7 @@
 <p align="center">
   <img alt="license" src="https://img.shields.io/badge/license-MIT-blue.svg" />
   <img alt="android" src="https://img.shields.io/badge/Android-7.0%2B-3DDC84.svg" />
-  <img alt="version" src="https://img.shields.io/badge/version-0.3.0-3B82F6.svg" />
+  <img alt="version" src="https://img.shields.io/badge/version-0.3.1-3B82F6.svg" />
   <img alt="dependencies" src="https://img.shields.io/badge/runtime%20deps-0-brightgreen.svg" />
 </p>
 
@@ -30,7 +30,7 @@
 交付形态是 **Android APK**，不是网页套壳：
 
 - 无 Gradle、无 AndroidX、无 Kotlin、无第三方运行时依赖；
-- 一个约 81 KB 的 APK，直接调用线上网关；
+- 一个约 82 KB 的 APK，直接调用线上网关；
 - 附近线路、搜索、线路详情、发车时刻表、换向、收藏、上下车提醒、本机历史到站；
 - 深色/亮色界面与四档字号，无广告、无登录、无埋点、无上传。
 
@@ -51,7 +51,7 @@
 | ⭐ 收藏 | 本机保存关注线路，关注页集中查看，长按取消 |
 | 🔔 上下车提醒 | 点时间轴任一站点，设置上车/提前 N 站/下车提醒；前台服务轮询并发通知 |
 | 🕘 历史到站 | 本机 SQLite 记录车辆跨站时刻，按 30 分钟桶展示平均值与样本数 |
-| 🌆 城市切换 | 499 个城市，支持中文/拼音搜索、热门城市、GPS 反查 |
+| 🌆 城市切换 | 506 个城市（合并 goocity 与旧 citylist），支持中文/拼音搜索、热门城市在前、GPS 反查 |
 | ↔️ 横向时间轴 | 站点横向滚动、自动聚焦最近站；灰=已过、蓝=车辆下一站、绿=你在这、橙=下车站 |
 | 🌗 亮色 / 深色 | 设置内即时切换，状态栏与导航栏同步适配，偏好持久化 |
 | 🔠 可调字号 | 标准 100% / 大 115% / 特大 130% / 超大 150%，全局生效并持久化 |
@@ -84,17 +84,17 @@
 
 仓库内附构建好的 APK：
 
-    release/chelaile-open-0.3.0.apk
+    release/chelaile-open-0.3.1.apk
 
 - 大小：82,495 字节
-- SHA-256：971b2eef256437e565da3fd2144069d6df8c818a8eecbe570fe38a775251f0c4
-- GitHub Releases：https://github.com/Lumorian/chelaile-open/releases/tag/v0.3.0
+- SHA-256：3615c3a80e0381c47d2172bea241f4a71127e16e21bdf2fe876562625c8865a6
+- GitHub Releases：https://github.com/Lumorian/chelaile-open/releases/tag/v0.3.1
 - 最低系统：Android 7.0（API 24）
 - 目标 SDK：34
 
 安装：
 
-    adb install -r release/chelaile-open-0.3.0.apk
+    adb install -r release/chelaile-open-0.3.1.apk
     adb shell am start -n org.chelaileopen.app/.MainActivity
 
 首次启动会请求定位权限；授权后自动定位并匹配城市。通知权限不在启动时请求，首次设置到站提醒时再请求。拒绝定位仍可手动选城市。
@@ -114,7 +114,7 @@ APK 使用仓库内的 debug keystore 签名，只适合本地测试。正式分
     export ANDROID_SDK_ROOT=$HOME/android-sdk
     cd apps/android
     ./build.sh
-    # 产物：build/chelaile-open-0.3.0.apk
+    # 产物：build/chelaile-open-0.3.1.apk
 
 脚本依次执行 aapt2 compile/link、javac、d8、zipalign、apksigner。首次运行会自动生成 keystore/debug.keystore。
 
@@ -141,10 +141,10 @@ APK 使用仓库内的 debug keystore 签名，只适合本地测试。正式分
 
 协议要点：
 
-- 网关：https://web.chelaile.net.cn
+- 网关：web 接口用 https://web.chelaile.net.cn；城市主列表 goocity 接口用 https://api.chelaile.net.cn
 - **H5 参数**：s=h5、v=9.1.2、vc=1、src=wechat_shaoguan、sign=1、cityId、geo_lat/geo_lng、lat/lng、gpstype=wgs；用于 encryptedLineDetail、encryptedPhyStnDetail、depTimeTable 等
 - **App 参数**：s=android、v=7.6.8、vc=436、src=android、sign=1、cityId、geo_lat/geo_lng、lat/lng、gpstype=wgs；用于 nearLines、nearPhysicalStns、timeTable 等明文端点
-- 请求头必须带 Android Chrome UA 与 Referer: https://web.chelaile.net.cn/
+- 请求头必须带 Android Chrome UA 与 Referer（跟随请求域名：web / api）
 - 响应壳：\*\*YGKJ{...}YGKJ##；少数接口直接返回 data
 - 加密端点：H5 AES-256-ECB/PKCS#7，密文在 data.encryptResult，Base64 编码；App 参数下的 encrypted 端点密文格式不同，未解，不依赖
 - cryptoSign：有序 k=v&... 拼接固定盐后取 MD5；当前服务端不校验，但客户端仍按原协议发送
@@ -164,15 +164,16 @@ APK 使用仓库内的 debug keystore 签名，只适合本地测试。正式分
 
 ## 已知限制
 
-1. **加密线路详情仍是 H5 通道**：H5 encryptedLineDetail 只对韶关返回 buses；其它城市用 H5 静态站点 + App 明文 timeTable 补全动态车辆。App 参数下的 encrypted 端点密文格式不同，当前未解。
-2. **夜间空窗**：0:00–5:00 上游几乎无车，界面显示「等待下一班/首班未发」，这是真实状态。
-3. **搜索是客户端过滤**：服务端 encryptedNSearch 参数未逆清；首次需下载整城线路表，北京约 1.5 MB。
-4. **时刻表并非所有线路都有**：只有 lineDetail.depTable=1 的线路才请求 depTimeTable。
-5. **历史到站只在本机**：公开接口不提供历史到站；本机记录依赖多次打开线路页，样本少时只显示「还没有记录」。
-6. **提醒依赖前台服务**：系统省电策略可能回收；轮询间隔 20 秒，精度有限。
-7. **未实现**：地图选站、地铁换乘、账号登录、支付、广告、系统推送、语音搜索。
-8. **路线推荐只做直达**：按起点附近线路与完整站序匹配上/下车站，暂不做一次换乘；无直达时会明确提示「没有找到直达方案」。
-9. **接口可能随时变更**：本项目只做学习研究，不保证长期可用。
+1. **城市列表是两来源并集**：合并 goocity moreCities（494 城）与旧 citylist（500 城）后共 506 城，补齐天津、广州、深圳、厦门、兰州、洛阳；上游无实时数据的 17 城与两来源均不存在的 9 个地级市不纳入、不伪造 ID。
+2. **加密线路详情仍是 H5 通道**：H5 encryptedLineDetail 只对韶关返回 buses；其它城市用 H5 静态站点 + App 明文 timeTable 补全动态车辆。App 参数下的 encrypted 端点密文格式不同，当前未解。
+3. **夜间空窗**：0:00–5:00 上游几乎无车，界面显示「等待下一班/首班未发」，这是真实状态。
+4. **搜索是客户端过滤**：服务端 encryptedNSearch 参数未逆清；首次需下载整城线路表，北京约 1.5 MB。
+5. **时刻表并非所有线路都有**：只有 lineDetail.depTable=1 的线路才请求 depTimeTable。
+6. **历史到站只在本机**：公开接口不提供历史到站；本机记录依赖多次打开线路页，样本少时只显示「还没有记录」。
+7. **提醒依赖前台服务**：系统省电策略可能回收；轮询间隔 20 秒，精度有限。
+8. **未实现**：地图选站、地铁换乘、账号登录、支付、广告、系统推送、语音搜索。
+9. **路线推荐只做直达**：按起点附近线路与完整站序匹配上/下车站，暂不做一次换乘；无直达时会明确提示「没有找到直达方案」。
+10. **接口可能随时变更**：本项目只做学习研究，不保证长期可用。
 
 ## 仓库结构
 
@@ -192,7 +193,7 @@ APK 使用仓库内的 debug keystore 签名，只适合本地测试。正式分
 | [docs/02-协议参考.md](docs/02-协议参考.md) | 端点、参数、响应、加密签名、错误码、curl 示例 |
 | [docs/03-架构与实现.md](docs/03-架构与实现.md) | TypeScript 协议层/BFF/Web 的架构与数据流 |
 | [docs/04-合规与免责.md](docs/04-合规与免责.md) | 法律边界、抓取频率、数据归属、侵权处理 |
-| [docs/05-路线图与已知问题.md](docs/05-路线图与已知问题.md) | Android 0.3.0 状态、已知问题与后续计划 |
+| [docs/05-路线图与已知问题.md](docs/05-路线图与已知问题.md) | Android 0.3.1 状态、已知问题与后续计划 |
 | [docs/06-Android客户端.md](docs/06-Android客户端.md) | Android 架构、构建、协议、时间轴/时刻表/提醒/坐标、验证清单 |
 
 ## 合规与免责

@@ -2,6 +2,28 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.3.1] - 2026-12-28
+
+城市列表修复：合并 goocity 城市主列表与旧 citylist，补齐天津、广州、深圳等 6 城并保留旧接口独有 12 城。源码构建产物：apps/android/build/chelaile-open-0.3.1.apk；仓库发布副本：release/chelaile-open-0.3.1.apk（82,495 字节，SHA-256 3615c3a80e0381c47d2172bea241f4a71127e16e21bdf2fe876562625c8865a6）。
+
+### 修复
+
+- **城市列表缺天津等 6 城**：旧 `/cdatasource/citylist?type=all` 仅 500 城，缺天津、广州、深圳、厦门、兰州、洛阳；新增 `api.chelaile.net.cn/goocity/city/moreCities`（494 城）合并，两源并行、按 `cityId` 去重（moreCities 优先；旧接口 `hot` 语义相反，旧来源独有项 `hot` 归 0）、按 `hot` 降序，得 506 城，并保留旧接口独有的台北、万荣等 12 城；任一来源失败自动退化。
+- **Web 城市选择只显示前 60 城**：去掉 `cities.slice(0, 60)`，修复热门城市因 `.hot` 选择器写在内层 span 而未应用样式的问题。
+- **protocol / server / Android 同步**：新增 `mergeCityLists` 逻辑（TS `mergeCityLists`、Java `Api.cities()`）、`CHELAILE_API_BASE_URL` 可覆盖 goocity 域名；demo 城市补入天津、广州、深圳；CLI 与 Web 自动使用合并后的列表。
+
+### 文档
+
+- 更新协议参考、架构、Android 客户端、路线图与 README 中的城市数量（499 → 506）及两来源说明。
+
+### 验证
+
+- `npm test`：13 通过、0 失败；`CHELAILE_LIVE=1 node --test tests/live.test.ts`：5 通过、0 失败。
+- `/api/cities` 返回 506 城、无重复 `cityId`；`/api/locate?lat=39.0842&lng=117.2010` 定位到天津 006。
+- Android 0.3.1/build6 从零构建与签名通过。
+
+[0.3.1]: https://github.com/Lumorian/chelaile-open/releases/tag/v0.3.1
+
 ## [0.3.0] - 2026-11-09
 
 四项体验升级：横向时间轴、亮色模式、可调字号、地点搜索与直达推荐。源码构建产物：apps/android/build/chelaile-open-0.3.0.apk；仓库发布副本：release/chelaile-open-0.3.0.apk（82,495 字节，SHA-256 971b2eef256437e565da3fd2144069d6df8c818a8eecbe570fe38a775251f0c4）。
