@@ -22,9 +22,11 @@ export interface ApiResult<T> {
   fetchedAt: string;
 }
 
-async function wrap<T>(ctx: RequestContext, key: string, ttl: number, loader: () => Promise<T>): Promise<ApiResult<T>> {
-  const before = ctx.cache.get<T>(key);
-  const data = await ctx.cache.wrap(key, ttl, loader);
+async function wrap<T>(
+  ctx: RequestContext, key: string, ttl: number, loader: () => Promise<T>, minStartedAt?: number
+): Promise<ApiResult<T>> {
+  const before = ctx.cache.get<T>(key, minStartedAt);
+  const data = await ctx.cache.wrap(key, ttl, loader, minStartedAt);
   return { data, cached: before !== undefined, fetchedAt: new Date().toISOString() };
 }
 
@@ -119,7 +121,7 @@ function stripGeoDistances(detail: LineDetailData): LineDetailData {
   return { ...detail, stations, buses };
 }
 
-export async function lineDetail(ctx: RequestContext, cityId: string, p: LineDetailParams) {
+export async function lineDetail(ctx: RequestContext, cityId: string, p: LineDetailParams, minStartedAt?: number) {
   // 缓存 key 用 JSON 编码，避免自由文本里出现冒号造成不同请求撞 key；
   // 同时包含城市与方向，不同城市/上下行数据互不复用。
   // 不把经纬度放入共享缓存 key：坐标由公开接口传入，无限变化会使缓存 key 膨胀
@@ -135,5 +137,8 @@ export async function lineDetail(ctx: RequestContext, cityId: string, p: LineDet
     p.nextStationName,
     p.lineNo ?? ""
   ]);
-  return wrap(ctx, key, TTL.detail, async () => stripGeoDistances(await ctx.client.getLineDetail({ ...p, cityId })));
+  return wrap(ctx, key, TTL.detail,
+    async () => stripGeoDistances(await ctx.client.getLineDetail({ ...p, cityId })),
+    minStartedAt
+  );
 }

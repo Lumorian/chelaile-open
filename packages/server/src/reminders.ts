@@ -341,7 +341,7 @@ export class ReminderStore {
 
 export interface ReminderEngineDeps {
   store: ReminderStore;
-  check: (record: ReminderRecord) => Promise<BusInfo[]>;
+  check: (record: ReminderRecord, roundStart: number) => Promise<BusInfo[]>;
   send: (subscription: PushSubscriptionRecord, message: PushMessage) => Promise<PushSendResult>;
   now?: () => number;
   /** 已触发但发送失败时的重试间隔 */
@@ -369,6 +369,19 @@ function evalTitle(record: ReminderRecord): string {
 
 // 检查时间只用于界面展示；节流落盘，避免每个 15 秒轮询周期都重写整份提醒文件。
 const CHECK_STATE_SAVE_INTERVAL_MS = 60_000;
+
+const POLL_CONCURRENCY = 8;
+
+export function reminderDetailParams(record: ReminderRecord) {
+  return {
+    lineId: record.lineId,
+    lineName: record.lineName,
+    direction: String(record.direction),
+    stationName: record.stationName,
+    nextStationName: record.nextStationName ?? "",
+    targetOrder: String(record.stationOrder)
+  };
+}
 
 export class ReminderEngine {
   private readonly deps: ReminderEngineDeps;
@@ -402,10 +415,29 @@ export class ReminderEngine {
     let saved = false;
     try {
       const active = this.deps.store.reminders.filter((r) => r.status === "active");
-      for (const record of active) {
-        const changed = await this.processOne(record, now);
-        dirty = dirty || changed;
-      }
+      // 保留本轮已完成的查询，跨批次的相同请求也只访问一次上游。
+      const queries = new Map<string, Promise<BusInfo[]>>();
+      const check = (record: ReminderRecord) => {
+        const key = JSON.stringify([record.cityId, reminderDetailParams(record)]);
+        let query = queries.get(key);
+        if (!query) {
+          query = this.deps.check(record, now);
+          queries.set(key, query);
+        }
+        return query;
+      };
+      let cursor = 0;
+      const worker = async () => {
+        while (cursor < active.length) {
+          const record = active[cursor++];
+          try {
+            if (await this.processOne(record, check)) dirty = true;
+          } catch (err) {
+            this.log(`提醒处理异常：${record.id} ${safeLogText(String(err))}`);
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(POLL_CONCURRENCY, active.length) }, worker));
     } finally {
       if (dirty) {
         try {
@@ -430,10 +462,11 @@ export class ReminderEngine {
     }
   }
 
-  private async processOne(record: ReminderRecord, now: number): Promise<boolean> {
+  private async processOne(record: ReminderRecord, check: (record: ReminderRecord) => Promise<BusInfo[]>): Promise<boolean> {
     const nowFn = this.deps.now ?? Date.now;
+    const now = nowFn();
     const current = this.deps.store.reminders.find((r) => r.id === record.id);
-    if (!current || current.status !== "active" || current.expiresAt <= nowFn()) return false;
+    if (!current || current.status !== "active" || current.expiresAt <= now) return false;
     let dirty = false;
     // 记录更新（add）会清空 lastCheckedAt 并重置 lastAttemptAt；此时必须忽略旧的
     // persistedCheckAt，让更新后的首次检查立即落盘，而不是等满一个节流周期。
@@ -450,7 +483,7 @@ export class ReminderEngine {
     }
     let buses: BusInfo[];
     try {
-      buses = await this.deps.check(current);
+      buses = await check(current);
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       const message = "线路实时数据检查失败";
@@ -480,13 +513,14 @@ export class ReminderEngine {
       return dirty;
     }
 
-    current.lastAttemptAt = now;
+    current.lastAttemptAt = nowFn();
     const message: PushMessage = {
       title: evaluation.title ?? evalTitle(current),
       body: evaluation.body ?? "",
       url: reminderPageUrl(current),
       tag: `chelaile-reminder-${current.id}`
     };
+    const { endpoint, keys: { p256dh, auth } } = current.subscription;
     let result: PushSendResult;
     try {
       result = await this.deps.send(current.subscription, message);
@@ -507,6 +541,14 @@ export class ReminderEngine {
       after.firedAt = nowFn();
       after.lastError = undefined;
       this.log(`提醒已触发：${after.id} ${safeLogText(after.lineName)} ${safeLogText(after.stationName)}`);
+    } else if (
+      after.subscription.endpoint !== endpoint ||
+      after.subscription.keys.p256dh !== p256dh ||
+      after.subscription.keys.auth !== auth
+    ) {
+      // 旧请求的错误和重试冷却均不适用于轮换后的新订阅。
+      after.lastAttemptAt = undefined;
+      after.lastError = undefined;
     } else if (result.gone) {
       after.status = "expired";
       after.lastError = "订阅已失效";

@@ -283,7 +283,7 @@ export function SettingsView() {
         <div className="switch-row">
           <div>
             <div className="t">演示数据模式</div>
-            <div className="d">无网络时用内置样例展示界面（开发用）</div>
+            <div className="d">使用内置样例，暂停真实线路的本地提醒，已开启的服务端推送不受影响</div>
           </div>
           <button className={"switch " + (demoMode ? "on" : "")} onClick={() => setDemoMode(!demoMode)} aria-label="演示模式" />
         </div>

@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { ChelaileClient } from "../../protocol/src/index.ts";
 import { TtlCache } from "./cache.ts";
 import * as routes from "./routes.ts";
-import { ReminderEngine, ReminderStore, loadOrCreateVapid } from "./reminders.ts";
+import { ReminderEngine, ReminderStore, loadOrCreateVapid, reminderDetailParams } from "./reminders.ts";
 import { sendPush } from "./webpush.ts";
 import { loadOrCreateAuthSecret } from "./auth.ts";
 import { createApp } from "./app.ts";
@@ -66,15 +66,8 @@ const app = createApp({
 
 const engine = new ReminderEngine({
   store,
-  check: async (record) => {
-    const result = await routes.lineDetail(app.ctx, record.cityId, {
-      lineId: record.lineId,
-      lineName: record.lineName,
-      direction: String(record.direction),
-      stationName: record.stationName,
-      nextStationName: record.nextStationName ?? "",
-      targetOrder: String(record.stationOrder)
-    });
+  check: async (record, roundStart) => {
+    const result = await routes.lineDetail(app.ctx, record.cityId, reminderDetailParams(record), roundStart);
     return result.data.buses ?? [];
   },
   send: (subscription, message) => sendPush(subscription, message, vapid),

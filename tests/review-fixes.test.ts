@@ -1,5 +1,5 @@
 /**
- * 第二轮 PR 评审修复回归测试（离线，零网络）。
+ * PR 评审修复回归测试（离线，零网络）。
  */
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -10,11 +10,13 @@ import { tmpdir } from "node:os";
 import {
   AES_KEY,
   ChelaileClient,
+  demoLineDetail,
   evaluateReminder,
   type BusInfo
 } from "../packages/protocol/src/index.ts";
 import {
   ReminderEngine,
+  reminderDetailParams,
   ReminderStore,
   ReminderValidationError,
   loadOrCreateVapid,
@@ -1115,4 +1117,159 @@ test("API 客户端：并发 401 共用一次刷新请求并复用新 token", as
       delete (globalThis as unknown as Record<string, unknown>).localStorage;
     }
   }
+});
+
+for (const status of [404, 410]) {
+  test(`ReminderEngine：旧订阅 ${status} 不影响新订阅，未轮换时正常过期`, async () => {
+    let now = 1_700_000_000_000;
+    const store = new ReminderStore("unused");
+    store.save = async () => {};
+    const record = store.add(makeInput(), now);
+    const replacement = makeSubscription("new");
+    const sent: string[] = [];
+    let updated = 0;
+    const engine = new ReminderEngine({
+      store, now: () => now,
+      check: async () => [{ order: 5 }],
+      send: async (subscription) => {
+        sent.push(subscription.endpoint);
+        if (sent.length === 1) {
+          updated = store.updateSubscription(record.clientId, replacement, subscription.endpoint, now);
+        }
+        return { ok: false, gone: true, status };
+      }
+    });
+    await engine.tick();
+    assert.equal(updated, 1);
+    assert.equal(record.status, "active");
+    assert.equal(record.lastError, undefined);
+    assert.equal(record.lastAttemptAt, undefined);
+    now += 15_000;
+    await engine.tick();
+    assert.equal(sent[1], replacement.endpoint);
+    assert.equal(record.status, "expired");
+    assert.equal(record.lastError, "订阅已失效");
+  });
+}
+
+test("ReminderEngine：200 条提醒、每次 350ms，首轮在 15 秒内完成且并发受限", async () => {
+  const start = 1_700_000_000_000;
+  let now = start;
+  const store = new ReminderStore("unused");
+  store.save = async () => {};
+  const input = makeInput({ ttlMinutes: 1 });
+  for (let i = 0; i < 200; i++) store.add({ ...input, lineId: String(i), clientId: String(i) }, now);
+  let peak = 0;
+  const starts: number[] = [];
+  const pending: Array<() => void> = [];
+  const engine = new ReminderEngine({
+    store, now: () => now,
+    check: () => new Promise((resolve) => {
+      starts.push(now - start);
+      pending.push(() => resolve([]));
+      peak = Math.max(peak, pending.length);
+    }),
+    send: async () => ({ ok: true, status: 201 })
+  });
+  const round = engine.tick();
+  while (pending.length) {
+    now += 350;
+    for (const finish of pending.splice(0)) finish();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+  await round;
+  assert.equal(starts.length, 200);
+  assert.ok(peak > 1 && peak <= 8, `最大并发 ${peak}`);
+  assert.ok(Math.max(...starts) <= 8_400);
+  assert.ok(now - start < 15_000);
+});
+
+test("ReminderEngine：同轮合并，第 15 秒捕获到站，下一轮过站不误报", async (t) => {
+  const start = 1_700_000_000_000;
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const store = new ReminderStore("unused");
+  store.save = async () => {};
+  const client = new ChelaileClient();
+  const calls: number[] = [];
+  client.getLineDetail = async () => {
+    const at = Date.now() - start;
+    calls.push(at);
+    t.mock.timers.tick(300);
+    return { ...demoLineDetail(), buses: [{ order: at < 15_000 ? 1 : at < 30_000 ? 5 : 6 }] };
+  };
+  const ctx = { client, cache: new TtlCache() };
+  const records = Array.from({ length: 12 }, (_, i) => store.add(makeInput({ clientId: String(i) })));
+  let checks = 0;
+  const engine = new ReminderEngine({
+    store,
+    check: async (r, roundStart) => {
+      checks++;
+      const result = await routes.lineDetail(ctx, r.cityId, reminderDetailParams(r), roundStart);
+      return result.data.buses;
+    },
+    send: async () => ({ ok: true, status: 201 })
+  });
+  await engine.tick();
+  assert.ok(records.every((r) => r.status === "active"));
+  t.mock.timers.setTime(start + 15_000);
+  await engine.tick();
+  assert.ok(records.every((r) => r.status === "fired"));
+  t.mock.timers.setTime(start + 30_000);
+  const late = store.add(makeInput());
+  await engine.tick();
+  assert.equal(late.status, "active");
+  assert.equal(checks, 3);
+  assert.deepEqual(calls, [0, 15_000, 30_000]);
+});
+
+test("TTL：到轮询边界即刷新，旧在途请求返回时不覆盖更新数据", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 0 });
+  const cache = new TtlCache();
+  await cache.wrap("detail", 15_000, async () => {
+    t.mock.timers.tick(300);
+    return 1;
+  });
+  t.mock.timers.setTime(15_000);
+  assert.equal(cache.get("detail"), undefined);
+  let finish!: (value: number) => void;
+  const old = cache.wrap("detail", 15_000, () => new Promise<number>((resolve) => { finish = resolve; }));
+  t.mock.timers.tick(300);
+  const fresh = await cache.wrap("detail", 15_000, async () => 3, Date.now());
+  assert.equal(fresh, 3);
+  finish(2);
+  assert.equal(await old, 2);
+  assert.equal(cache.get("detail"), 3);
+  t.mock.timers.tick(1000);
+  assert.equal(await cache.wrap("detail", 15_000, async () => 4, Date.now()), 4);
+});
+
+test("ReminderEngine：同一端点密钥已更新时忽略旧失败，新密钥下一轮成功后不再重复发送", async () => {
+  let now = 1_700_000_000_000;
+  const store = new ReminderStore("unused");
+  store.save = async () => {};
+  const record = store.add(makeInput(), now);
+  const replacement = makeSubscription();
+  assert.equal(replacement.endpoint, record.subscription.endpoint);
+  const keys: string[] = [];
+  const engine = new ReminderEngine({
+    store, now: () => now,
+    check: async () => [{ order: 5 }],
+    send: async (subscription) => {
+      keys.push(subscription.keys.p256dh);
+      if (keys.length === 1) {
+        store.updateSubscription(record.clientId, replacement, subscription.endpoint, now);
+        return { ok: false, status: 410, gone: true };
+      }
+      return { ok: true, status: 201 };
+    }
+  });
+  await engine.tick();
+  assert.equal(record.status, "active");
+  now += 15_000;
+  await engine.tick();
+  assert.equal(record.status, "fired");
+  now += 15_000;
+  await engine.tick();
+  assert.equal(keys.length, 2);
+  assert.equal(keys[1], replacement.keys.p256dh);
 });

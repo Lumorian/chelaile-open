@@ -1,13 +1,13 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { demoCities, evaluateReminder, type City, type ReminderKind } from "../../../packages/protocol/src/index.ts";
+import { demoCities, type City, type ReminderKind } from "../../../packages/protocol/src/index.ts";
 import { api, setDemoEnabled, type ServerReminderPayload } from "./api.ts";
 import {
   ensurePushSubscription,
   getPushEnvironment,
   PushFallbackError,
-  reminderUrlFor,
   type ReminderStatus
 } from "./push.ts";
+import { dismissAlert, notifyLocal, pollLocalReminders, splitLocalReminders, type LocalMode } from "./lib/localReminders.ts";
 
 export interface GeoPoint {
   lat: number;
@@ -89,6 +89,7 @@ const LS = {
   lastPage: "chelaile.lastPage",
   lastSearch: "chelaile.lastSearch",
   localReminders: "chelaile.localReminders",
+  demoReminders: "chelaile.demoReminders",
   keepAwake: "chelaile.keepAwake"
 };
 
@@ -238,8 +239,13 @@ function initialPage(): Page {
   return fromHash;
 }
 
-function saveLocalReminders(list: WebReminder[]): void {
-  writeJson(LS.localReminders, list);
+function readLocalList(key: string): WebReminder[] {
+  const list = readJson<WebReminder[]>(key, []);
+  return Array.isArray(list) ? list.filter((r) => typeof r?.lineId === "string") : [];
+}
+
+function loadLocalReminders() {
+  return splitLocalReminders(readLocalList(LS.localReminders), readLocalList(LS.demoReminders));
 }
 
 function mapServerReminder(r: ServerReminderPayload): WebReminder {
@@ -335,17 +341,26 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [locating, setLocating] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
-  const [localReminders, setLocalReminders] = useState<WebReminder[]>(() => readJson<WebReminder[]>(LS.localReminders, []));
+  const mode: LocalMode = demoMode ? "demo" : "real";
+  const [localLists, setLocalLists] = useState(loadLocalReminders);
+  const localRef = useRef(localLists);
   const [serverReminders, setServerReminders] = useState<WebReminder[]>([]);
-  const localRemindersRef = useRef(localReminders);
-  useEffect(() => {
-    localRemindersRef.current = localReminders;
-  }, [localReminders]);
-  const [reminderAlert, setReminderAlert] = useState<ReminderAlert | null>(null);
-  const localCheckingRef = useRef(false);
+  const [queues, setQueues] = useState<Record<LocalMode, ReminderAlert[]>>({ real: [], demo: [] });
+  const reminderAlert = queues[mode][0] ?? null;
   const [keepAwake, setKeepAwakeState] = useState<boolean>(() => readJson<boolean>(LS.keepAwake, false));
   const demoModeRef = useRef(demoMode);
-  demoModeRef.current = demoMode;
+
+  useEffect(() => {
+    const existing = readLocalList(LS.localReminders);
+    if (!existing.some((r) => r.lineId.startsWith("demo-"))) return;
+    // 先写演示列表，写入失败时保留旧数据供下次启动重试。
+    try {
+      localStorage.setItem(LS.demoReminders, JSON.stringify(localRef.current.demo));
+      localStorage.setItem(LS.localReminders, JSON.stringify(localRef.current.real));
+    } catch {
+      // 存储不可用时仍在内存中隔离两种模式。
+    }
+  }, []);
 
   // hash 路由：浏览器前进/后退也能工作；恢复上次页面时把 hash 同步回去
   useEffect(() => {
@@ -410,6 +425,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const setDemoMode = useCallback((on: boolean) => {
+    demoModeRef.current = on;
     setDemoModeState(on);
     setDemoEnabled(on);
     writeJson(LS.demo, on);
@@ -487,28 +503,25 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     };
   }, [demoMode, refreshReminders]);
 
-  const upsertLocal = useCallback((record: WebReminder) => {
-    setLocalReminders((prev) => {
-      const index = prev.findIndex((r) => r.status === "active" && sameRule(r, record));
-      let next: WebReminder[];
-      if (index >= 0) {
-        next = prev.slice();
-        next[index] = { ...record, id: prev[index].id, createdAt: prev[index].createdAt };
-      } else {
-        next = [...prev, record].slice(-50);
-      }
-      saveLocalReminders(next);
-      return next;
-    });
-  }, []);
+  // 先同步更新 ref，确保同一事件循环内返回的异步查询也能看到取消或升级。
+  const changeLocal = useCallback((edit: (list: WebReminder[]) => WebReminder[]) => {
+    const prev = localRef.current[mode];
+    const next = edit(prev);
+    if (next === prev) return;
+    localRef.current = { ...localRef.current, [mode]: next };
+    setLocalLists(localRef.current);
+    writeJson(mode === "demo" ? LS.demoReminders : LS.localReminders, next);
+  }, [mode]);
 
-  const updateLocal = useCallback((id: string, patch: Partial<WebReminder>) => {
-    setLocalReminders((prev) => {
-      const next = prev.map((r) => (r.id === id ? { ...r, ...patch } : r));
-      saveLocalReminders(next);
+  const upsertLocal = useCallback((record: WebReminder) => {
+    changeLocal((prev) => {
+      const index = prev.findIndex((r) => r.status === "active" && sameRule(r, record));
+      if (index < 0) return [...prev, record].slice(-50);
+      const next = prev.slice();
+      next[index] = { ...record, id: prev[index].id, createdAt: prev[index].createdAt };
       return next;
     });
-  }, []);
+  }, [changeLocal]);
 
   const createReminder = useCallback(
     async (input: CreateReminderInput): Promise<{ mode: "push" | "local"; message: string }> => {
@@ -543,6 +556,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         };
       }
 
+      if (input.lineId.startsWith("demo-")) throw new Error("请在演示模式下设置样例线路提醒");
       const env = getPushEnvironment();
       if (env.supported) {
         let subscription: Awaited<ReturnType<typeof ensurePushSubscription>>;
@@ -577,24 +591,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         const mapped = mapServerReminder(result.reminder);
         setServerReminders((prev) => [mapped, ...prev.filter((r) => r.id !== mapped.id)]);
         // 若之前因推送不可用创建过同规则本地提醒，升级后移除避免重复
-        setLocalReminders((prev) => {
-          const next = prev.filter(
-            (r) =>
-              !(
-                r.status === "active" &&
-                sameRule(r, {
-                  cityId: input.cityId,
-                  lineId: input.lineId,
-                  direction,
-                  stationOrder: input.stationOrder,
-                  kind: input.kind,
-                  advance: input.advance
-                })
-              )
-          );
-          if (next.length !== prev.length) saveLocalReminders(next);
-          return next;
-        });
+        changeLocal((prev) => prev.filter((r) => !(r.status === "active" && sameRule(r, mapped))));
         return {
           mode: "push",
           message: "已开启后台提醒：服务端每 15 秒检查一次，应用退到后台也会推送"
@@ -608,17 +605,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         message: `已开启本地提醒：${reason}。应用在前台时每 15 秒检查一次`
       };
     },
-    [demoMode, upsertLocal]
+    [demoMode, upsertLocal, changeLocal]
   );
 
   const cancelReminder = useCallback(
     async (id: string): Promise<boolean> => {
       if (id.startsWith("local-")) {
-        setLocalReminders((prev) => {
-          const next = prev.filter((r) => r.id !== id);
-          saveLocalReminders(next);
-          return next;
-        });
+        changeLocal((prev) => prev.filter((r) => r.id !== id));
         return true;
       }
       try {
@@ -630,7 +623,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         return false;
       }
     },
-    [showToast]
+    [showToast, changeLocal]
   );
 
   // 浏览器可能轮换推送订阅（pushsubscriptionchange）：启动时与 SW 通知时同步到服务端
@@ -673,73 +666,34 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   // 本地提醒监控：前台每 15 秒检查一次，回到前台立即检查（系统推送不可用时的兜底）
   useEffect(() => {
+    let disposed = false;
+    let checking = false;
     const check = async () => {
-      if (document.visibilityState !== "visible" || localCheckingRef.current) return;
-      localCheckingRef.current = true;
+      if (document.visibilityState !== "visible" || checking) return;
+      checking = true;
       try {
-      const now = Date.now();
-      const expired = localRemindersRef.current.filter((r) => r.status === "active" && r.expiresAt <= now);
-      for (const r of expired) updateLocal(r.id, { status: "expired", lastError: "提醒已过期" });
-      const active = localRemindersRef.current.filter((r) => r.status === "active" && r.expiresAt > now);
-      for (const r of active) {
-        try {
-          const detail = await api.lineDetail({
-            lineId: r.lineId,
-            lineName: r.lineName,
-            direction: r.direction,
-            stationName: r.stationName,
-            nextStationName: r.nextStationName,
-            targetOrder: r.stationOrder,
-            cityId: r.cityId,
-            lat: geo.lat,
-            lng: geo.lng
-          });
-          const evaluation = evaluateReminder(detail.buses ?? [], {
-            lineName: r.lineName,
-            stationName: r.stationName,
-            stationOrder: r.stationOrder,
-            advance: r.advance,
-            kind: r.kind
-          });
-          if (!evaluation.fire) {
-            updateLocal(r.id, { lastCheckedAt: Date.now(), lastError: undefined });
-            continue;
-          }
-          const title = evaluation.title ?? r.lineName + (r.kind === "alight" ? " 下车提醒" : " 到站提醒");
-          const body = evaluation.body ?? "";
-          const url = reminderUrlFor(r);
-          if ("Notification" in window && Notification.permission === "granted") {
-            try {
-              const reg = "serviceWorker" in navigator ? await navigator.serviceWorker.getRegistration() : undefined;
-              const options: NotificationOptions = {
-                body,
-                icon: "/icons/icon-192.png",
-                badge: "/icons/badge-96.png",
-                tag: "chelaile-local-" + r.id,
-                requireInteraction: true,
-                data: { url }
-              };
-              if (reg) await reg.showNotification(title, options);
-              else new Notification(title, options);
-            } catch {
-              try {
-                new Notification(title, { body });
-              } catch {
-                // 通知不可用时只显示应用内横幅
-              }
-            }
-          }
-          updateLocal(r.id, { status: "fired", firedAt: Date.now(), lastCheckedAt: Date.now(), lastError: undefined });
-          setReminderAlert((cur) => cur ?? { id: "local-" + r.id + "-" + Date.now(), title, body, url });
-        } catch (err) {
-          updateLocal(r.id, {
-            lastCheckedAt: Date.now(),
-            lastError: err instanceof Error ? err.message : "检查失败"
-          });
-        }
-      }
+        await pollLocalReminders({
+          current: () => disposed || demoModeRef.current !== demoMode ? [] : localRef.current[mode],
+          update: (id, patch) => changeLocal((list) => list.map((r) => r.id === id ? { ...r, ...patch } : r)),
+          query: async (r) => {
+            const detail = await api.lineDetail({
+              lineId: r.lineId,
+              lineName: r.lineName,
+              direction: r.direction,
+              stationName: r.stationName,
+              nextStationName: r.nextStationName,
+              targetOrder: r.stationOrder,
+              cityId: r.cityId,
+              lat: geo.lat,
+              lng: geo.lng
+            }, demoMode);
+            return detail.buses ?? [];
+          },
+          notify: demoMode ? undefined : notifyLocal,
+          enqueue: (alert) => setQueues((prev) => ({ ...prev, [mode]: [...prev[mode], alert] }))
+        });
       } finally {
-        localCheckingRef.current = false;
+        checking = false;
       }
     };
     void check();
@@ -749,28 +703,27 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     };
     document.addEventListener("visibilitychange", onVisible);
     return () => {
+      disposed = true;
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [updateLocal, geo.lat, geo.lng]);
+  }, [mode, demoMode, changeLocal, geo.lat, geo.lng]);
 
-  // 应用内提醒横幅 15 秒后自动收起
+  const dismissReminderAlert = useCallback(() => {
+    setQueues((prev) => ({ ...prev, [mode]: dismissAlert(prev[mode], reminderAlert) }));
+  }, [mode, reminderAlert]);
+
   useEffect(() => {
     if (!reminderAlert) return;
-    const alertId = reminderAlert.id;
-    const timer = window.setTimeout(() => {
-      setReminderAlert((cur) => (cur && cur.id === alertId ? null : cur));
-    }, 15_000);
+    const timer = window.setTimeout(dismissReminderAlert, 15_000);
     return () => window.clearTimeout(timer);
-  }, [reminderAlert]);
-
-  const dismissReminderAlert = useCallback(() => setReminderAlert(null), []);
+  }, [reminderAlert, dismissReminderAlert]);
 
   const reminders = useMemo(() => {
-    const all = [...serverReminders, ...localReminders];
+    const all = mode === "demo" ? [...localLists.demo] : [...serverReminders, ...localLists.real];
     const rank: Record<ReminderStatus, number> = { active: 0, fired: 1, error: 2, expired: 3 };
     return all.sort((a, b) => rank[a.status] - rank[b.status] || b.createdAt - a.createdAt);
-  }, [serverReminders, localReminders]);
+  }, [serverReminders, localLists, mode]);
 
   // 开启时尽量保持屏幕常亮（对本地/前台提醒更稳）
   const setKeepAwake = useCallback((on: boolean) => {

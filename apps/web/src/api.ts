@@ -356,8 +356,8 @@ export const api = {
     cityId: string;
     lat?: number;
     lng?: number;
-  }) =>
-    demoEnabled
+  }, demo = demoEnabled) =>
+    demo
       ? later(demoLineDetail(p.lineId, Number(p.targetOrder)))
       : get<LineDetailData>("/api/line/" + encodeURIComponent(p.lineId) + "/detail", { ...p }),
 
