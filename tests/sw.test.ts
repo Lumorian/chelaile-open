@@ -14,42 +14,81 @@ function fakeIndexedDb(entries: Record<string, unknown>) {
           close() {},
           transaction() {
             const tx: Record<string, unknown> = {};
-            const operations: Array<() => void> = [];
-            tx.objectStore = () => ({
-              get(key: string) {
-                const getRequest: Record<string, unknown> = {};
-                operations.push(() => {
-                  getRequest.result = entries[key];
-                  queueMicrotask(() => {
-                    (getRequest.onsuccess as (() => void) | undefined)?.();
-                    queueMicrotask(() => (tx.oncomplete as (() => void) | undefined)?.());
-                  });
+            let queue: Array<() => void> = [];
+            let drainScheduled = false;
+            let completed = false;
+
+            const complete = () => {
+              if (completed) return;
+              completed = true;
+              (tx.oncomplete as (() => void) | undefined)?.();
+            };
+            const fail = (err: unknown) => {
+              if (completed) return;
+              completed = true;
+              tx.error = err;
+              (tx.onerror as (() => void) | undefined)?.();
+            };
+            const drain = () => {
+              drainScheduled = false;
+              if (completed) return;
+              if (queue.length === 0) {
+                complete();
+                return;
+              }
+              const task = queue.shift()!;
+              try {
+                task();
+              } catch (err) {
+                fail(err);
+                return;
+              }
+              scheduleDrain();
+            };
+            const scheduleDrain = () => {
+              if (drainScheduled || completed) return;
+              drainScheduled = true;
+              queueMicrotask(drain);
+            };
+            const requestOp = (run: (req: Record<string, unknown>) => void) => {
+              const req: Record<string, unknown> = {};
+              queue.push(() => {
+                queueMicrotask(() => {
+                  if (completed) return;
+                  try {
+                    run(req);
+                    (req.onsuccess as (() => void) | undefined)?.();
+                  } catch (err) {
+                    fail(err);
+                  }
                 });
-                return getRequest;
+              });
+              scheduleDrain();
+              return req;
+            };
+            const store = {
+              get(key: string) {
+                return requestOp((req) => {
+                  req.result = entries[key];
+                });
               },
               put(value: unknown, key: string) {
-                operations.push(() => {
+                return requestOp(() => {
                   entries[key] = value;
-                  queueMicrotask(() => (tx.oncomplete as (() => void) | undefined)?.());
                 });
-                return {};
               },
               delete(key: string) {
-                operations.push(() => {
+                return requestOp(() => {
                   delete entries[key];
-                  queueMicrotask(() => (tx.oncomplete as (() => void) | undefined)?.());
                 });
-                return {};
               }
-            });
-            queueMicrotask(() => {
-              try {
-                for (const operation of operations) operation();
-              } catch (err) {
-                tx.error = err;
-                (tx.onerror as (() => void) | undefined)?.();
-              }
-            });
+            };
+            tx.objectStore = () => store;
+            tx.abort = () => {
+              if (completed) return;
+              completed = true;
+              (tx.onabort as (() => void) | undefined)?.();
+            };
             return tx;
           }
         };
@@ -516,4 +555,374 @@ test("Service Worker：activate 不等待网络重试；缺少 index.html 也不
   assert.equal(completeShell.claimed, 1);
   assert.equal(completeShell.fetchCalls, 0);
   assert.deepEqual(completeShell.deleted, ["chelaile-shell-v1"], "只清理旧版本车来了缓存");
+});
+
+test("Service Worker：重试成功时原子比较快照清理，不删除期间新写入的新轮换 pending", async () => {
+  const source = await readFile(
+    fileURLToPath(new URL("../apps/web/public/sw.js", import.meta.url)),
+    "utf8"
+  );
+  const listeners = new Map<string, (event: unknown) => void>();
+  const pendingV1 = {
+    oldEndpoint: "https://fcm.googleapis.com/old",
+    subscription: {
+      endpoint: "https://fcm.googleapis.com/v1",
+      keys: { p256dh: "v1-p256dh", auth: "v1-auth" }
+    }
+  };
+  const pendingV2 = {
+    oldEndpoint: "https://fcm.googleapis.com/v1",
+    subscription: {
+      endpoint: "https://fcm.googleapis.com/v2",
+      keys: { p256dh: "v2-p256dh", auth: "v2-auth" }
+    }
+  };
+  const entries: Record<string, unknown> = {
+    clientAuth: { clientId: "c-1", token: "signed.token" },
+    pendingPushRefresh: pendingV1
+  };
+  const messages: unknown[] = [];
+  const fetchUrls: string[] = [];
+  const sandbox = {
+    console,
+    Uint8Array,
+    atob: globalThis.atob,
+    Response,
+    URL,
+    indexedDB: fakeIndexedDb(entries),
+    fetch: async (url: string) => {
+      fetchUrls.push(url);
+      if (url === "/api/push/refresh-subscription") {
+        // 模拟发送期间另一处 pushsubscriptionchange 写入了更新的轮换快照。
+        entries.pendingPushRefresh = pendingV2;
+        return new Response(JSON.stringify({ ok: true, data: { updated: 1 } }), { status: 200 });
+      }
+      throw new Error("unexpected fetch " + url);
+    },
+    self: {
+      addEventListener(type: string, handler: (event: unknown) => void) {
+        listeners.set(type, handler);
+      },
+      clients: {
+        matchAll: async () => [
+          {
+            postMessage(message: unknown) {
+              messages.push(message);
+            }
+          }
+        ]
+      },
+      registration: { pushManager: {} }
+    }
+  };
+  sandbox.self.self = sandbox.self;
+  vm.runInNewContext(source, sandbox);
+
+  const handler = listeners.get("message");
+  assert.ok(handler);
+  const waits: Promise<unknown>[] = [];
+  handler({
+    data: { type: "RETRY_PUSH_REFRESH" },
+    waitUntil(promise: Promise<unknown>) {
+      waits.push(promise);
+    }
+  });
+  await Promise.all(waits);
+
+  assert.deepEqual(fetchUrls, ["/api/push/refresh-subscription"]);
+  assert.deepEqual(JSON.parse(JSON.stringify(entries.pendingPushRefresh)), pendingV2, "新轮换快照不能被本次成功同步误删");
+  assert.deepEqual(JSON.parse(JSON.stringify(messages[messages.length - 1])), {
+    type: "pushsubscriptionchange",
+    synced: true
+  });
+});
+
+test("Service Worker：401 刷新后遇 5xx 退避重试沿用新 token，不拿旧 token 重复 401 刷新", async () => {
+  const source = await readFile(
+    fileURLToPath(new URL("../apps/web/public/sw.js", import.meta.url)),
+    "utf8"
+  );
+  const listeners = new Map<string, (event: unknown) => void>();
+  const entries: Record<string, unknown> = {
+    clientAuth: { clientId: "c-1", token: "old.token" },
+    pendingPushRefresh: {
+      oldEndpoint: "https://fcm.googleapis.com/old",
+      subscription: {
+        endpoint: "https://fcm.googleapis.com/new",
+        keys: { p256dh: "new-p256dh", auth: "new-auth" }
+      }
+    }
+  };
+  const calls: Array<{ url: string; auth: string | undefined }> = [];
+  let firstNewRequest = true;
+  const sandbox = {
+    console,
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    Uint8Array,
+    atob: globalThis.atob,
+    Response,
+    URL,
+    indexedDB: fakeIndexedDb(entries),
+    fetch: async (url: string, init: RequestInit) => {
+      const auth = (init.headers as Record<string, string> | undefined)?.Authorization;
+      calls.push({ url, auth });
+      if (url === "/api/push/refresh-subscription") {
+        if (auth === "Bearer old.token") {
+          return new Response(JSON.stringify({ ok: false, error: "未授权" }), { status: 401 });
+        }
+        if (auth === "Bearer fresh.token") {
+          if (firstNewRequest) {
+            firstNewRequest = false;
+            return new Response(JSON.stringify({ ok: false, error: "服务暂不可用" }), { status: 503 });
+          }
+          return new Response(JSON.stringify({ ok: true, data: { updated: 1 } }), { status: 200 });
+        }
+      }
+      if (url === "/api/client/refresh" && auth === "Bearer old.token") {
+        return new Response(JSON.stringify({ ok: true, data: { clientId: "c-1", token: "fresh.token" } }), {
+          status: 200
+        });
+      }
+      throw new Error("unexpected fetch " + url + " " + auth);
+    },
+    self: {
+      addEventListener(type: string, handler: (event: unknown) => void) {
+        listeners.set(type, handler);
+      },
+      clients: { matchAll: async () => [] },
+      registration: { pushManager: {} }
+    }
+  };
+  sandbox.self.self = sandbox.self;
+  vm.runInNewContext(source, sandbox);
+
+  const handler = listeners.get("message");
+  assert.ok(handler);
+  const waits: Promise<unknown>[] = [];
+  handler({
+    data: { type: "RETRY_PUSH_REFRESH" },
+    waitUntil(promise: Promise<unknown>) {
+      waits.push(promise);
+    }
+  });
+  await Promise.all(waits);
+
+  assert.deepEqual(
+    calls.map((c) => [c.url, c.auth]),
+    [
+      ["/api/push/refresh-subscription", "Bearer old.token"],
+      ["/api/client/refresh", "Bearer old.token"],
+      ["/api/push/refresh-subscription", "Bearer fresh.token"],
+      ["/api/push/refresh-subscription", "Bearer fresh.token"]
+    ],
+    "5xx 后下一次退避应继续使用刷新后的新 token"
+  );
+  assert.equal(entries.pendingPushRefresh, undefined);
+});
+
+test("Service Worker：401 时优先复用 IndexedDB 中已被其他上下文更新的 token，不重复请求刷新", async () => {
+  const source = await readFile(
+    fileURLToPath(new URL("../apps/web/public/sw.js", import.meta.url)),
+    "utf8"
+  );
+  const listeners = new Map<string, (event: unknown) => void>();
+  const entries: Record<string, unknown> = {
+    clientAuth: { clientId: "c-1", token: "old.token" },
+    pendingPushRefresh: {
+      oldEndpoint: "https://fcm.googleapis.com/old",
+      subscription: {
+        endpoint: "https://fcm.googleapis.com/new",
+        keys: { p256dh: "new-p256dh", auth: "new-auth" }
+      }
+    }
+  };
+  const calls: Array<{ url: string; auth: string | undefined }> = [];
+  const sandbox = {
+    console,
+    Uint8Array,
+    atob: globalThis.atob,
+    Response,
+    URL,
+    indexedDB: fakeIndexedDb(entries),
+    fetch: async (url: string, init: RequestInit) => {
+      const auth = (init.headers as Record<string, string> | undefined)?.Authorization;
+      calls.push({ url, auth });
+      if (url === "/api/push/refresh-subscription") {
+        if (auth === "Bearer old.token") {
+          // 模拟页面/另一个任务已用旧 token 刷新并把新 token 写入 IDB。
+          entries.clientAuth = { clientId: "c-1", token: "fresh.token" };
+          return new Response(JSON.stringify({ ok: false, error: "未授权" }), { status: 401 });
+        }
+        if (auth === "Bearer fresh.token") {
+          return new Response(JSON.stringify({ ok: true, data: { updated: 1 } }), { status: 200 });
+        }
+      }
+      throw new Error("unexpected fetch " + url + " " + auth);
+    },
+    self: {
+      addEventListener(type: string, handler: (event: unknown) => void) {
+        listeners.set(type, handler);
+      },
+      clients: { matchAll: async () => [] },
+      registration: { pushManager: {} }
+    }
+  };
+  sandbox.self.self = sandbox.self;
+  vm.runInNewContext(source, sandbox);
+
+  const handler = listeners.get("message");
+  assert.ok(handler);
+  const waits: Promise<unknown>[] = [];
+  handler({
+    data: { type: "RETRY_PUSH_REFRESH" },
+    waitUntil(promise: Promise<unknown>) {
+      waits.push(promise);
+    }
+  });
+  await Promise.all(waits);
+
+  assert.deepEqual(
+    calls.map((c) => [c.url, c.auth]),
+    [
+      ["/api/push/refresh-subscription", "Bearer old.token"],
+      ["/api/push/refresh-subscription", "Bearer fresh.token"]
+    ],
+    "IDB 已有新 token 时不应再调用 /api/client/refresh"
+  );
+  assert.equal(entries.pendingPushRefresh, undefined);
+});
+
+test("Service Worker：刷新成功但新 token 仍 401 时停止循环并保留 pending", async () => {
+  const source = await readFile(
+    fileURLToPath(new URL("../apps/web/public/sw.js", import.meta.url)),
+    "utf8"
+  );
+  const listeners = new Map<string, (event: unknown) => void>();
+  const entries: Record<string, unknown> = {
+    clientAuth: { clientId: "c-1", token: "old.token" },
+    pendingPushRefresh: {
+      oldEndpoint: "https://fcm.googleapis.com/old",
+      subscription: {
+        endpoint: "https://fcm.googleapis.com/new",
+        keys: { p256dh: "new-p256dh", auth: "new-auth" }
+      }
+    }
+  };
+  const calls: Array<{ url: string; auth: string | undefined }> = [];
+  const messages: unknown[] = [];
+  const sandbox = {
+    console,
+    Uint8Array,
+    atob: globalThis.atob,
+    Response,
+    URL,
+    indexedDB: fakeIndexedDb(entries),
+    fetch: async (url: string, init: RequestInit) => {
+      const auth = (init.headers as Record<string, string> | undefined)?.Authorization;
+      calls.push({ url, auth });
+      if (url === "/api/push/refresh-subscription") {
+        return new Response(JSON.stringify({ ok: false, error: "未授权" }), { status: 401 });
+      }
+      if (url === "/api/client/refresh" && auth === "Bearer old.token") {
+        return new Response(JSON.stringify({ ok: true, data: { clientId: "c-1", token: "fresh.token" } }), {
+          status: 200
+        });
+      }
+      throw new Error("unexpected fetch " + url + " " + auth);
+    },
+    self: {
+      addEventListener(type: string, handler: (event: unknown) => void) {
+        listeners.set(type, handler);
+      },
+      clients: {
+        matchAll: async () => [
+          {
+            postMessage(message: unknown) {
+              messages.push(message);
+            }
+          }
+        ]
+      },
+      registration: { pushManager: {} }
+    }
+  };
+  sandbox.self.self = sandbox.self;
+  vm.runInNewContext(source, sandbox);
+
+  const handler = listeners.get("message");
+  assert.ok(handler);
+  const waits: Promise<unknown>[] = [];
+  handler({
+    data: { type: "RETRY_PUSH_REFRESH" },
+    waitUntil(promise: Promise<unknown>) {
+      waits.push(promise);
+    }
+  });
+  await Promise.all(waits);
+
+  assert.deepEqual(
+    calls.map((c) => [c.url, c.auth]),
+    [
+      ["/api/push/refresh-subscription", "Bearer old.token"],
+      ["/api/client/refresh", "Bearer old.token"],
+      ["/api/push/refresh-subscription", "Bearer fresh.token"]
+    ],
+    "新 token 仍 401 应立即停止，不应继续刷新或退避"
+  );
+  assert.ok(entries.pendingPushRefresh, "失败时保留 pending 等页面恢复");
+  assert.deepEqual(JSON.parse(JSON.stringify(messages[messages.length - 1])), {
+    type: "pushsubscriptionchange",
+    synced: false
+  });
+});
+
+test("Service Worker：旧页面发来不带 endpoint 的 PUSH_REFRESH_SYNCED 时按当前浏览器订阅匹配清理", async () => {
+  const source = await readFile(
+    fileURLToPath(new URL("../apps/web/public/sw.js", import.meta.url)),
+    "utf8"
+  );
+  const listeners = new Map<string, (event: unknown) => void>();
+  const entries: Record<string, unknown> = {
+    pendingPushRefresh: {
+      oldEndpoint: "https://fcm.googleapis.com/old",
+      subscription: {
+        endpoint: "https://fcm.googleapis.com/current",
+        keys: { p256dh: "current-p256dh", auth: "current-auth" }
+      }
+    }
+  };
+  const sandbox = {
+    console,
+    Uint8Array,
+    atob: globalThis.atob,
+    Response,
+    URL,
+    indexedDB: fakeIndexedDb(entries),
+    self: {
+      addEventListener(type: string, handler: (event: unknown) => void) {
+        listeners.set(type, handler);
+      },
+      clients: { matchAll: async () => [] },
+      registration: {
+        pushManager: {
+          getSubscription: async () => ({ endpoint: "https://fcm.googleapis.com/current" })
+        }
+      }
+    }
+  };
+  sandbox.self.self = sandbox.self;
+  vm.runInNewContext(source, sandbox);
+
+  const handler = listeners.get("message");
+  assert.ok(handler);
+  const waits: Promise<unknown>[] = [];
+  handler({
+    data: { type: "PUSH_REFRESH_SYNCED" },
+    waitUntil(promise: Promise<unknown>) {
+      waits.push(promise);
+    }
+  });
+  await Promise.all(waits);
+  assert.equal(entries.pendingPushRefresh, undefined);
 });

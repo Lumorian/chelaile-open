@@ -45,6 +45,7 @@ export interface ClientAuth {
 let cachedAuth: ClientAuth | null = null;
 let authLoaded = false;
 let registerPromise: Promise<ClientAuth> | null = null;
+const refreshPromises = new Map<string, Promise<ClientAuth | null>>();
 
 /** 将凭证同步到 SW 使用的 IndexedDB；失败只影响无页面订阅恢复，不阻塞请求。 */
 function syncAuthToIdb(auth: ClientAuth): void {
@@ -85,7 +86,9 @@ export function clearClientAuth(expectedToken?: string): void {
   // 仅当当前凭证仍是失败请求使用的那个时才清理，避免并发 401 互相覆盖新 token。
   if (expectedToken !== undefined && cachedAuth && cachedAuth.token !== expectedToken) return;
   cachedAuth = null;
-  authLoaded = true;
+  // 允许之后重新从 localStorage 读取（例如用户/测试写入新凭证）；
+  // 当前 localStorage 已清空，因此正常流程下仍会走重新注册。
+  authLoaded = false;
   try {
     localStorage.removeItem(AUTH_KEY);
   } catch {
@@ -128,11 +131,7 @@ export async function ensureClientAuth(): Promise<ClientAuth> {
   return registerPromise;
 }
 
-/** 401 时刷新客户端 token（服务端允许过期 token 换取新 token），失败返回 null。 */
-async function refreshClientAuth(failedToken: string): Promise<ClientAuth | null> {
-  // 如果并发请求已经把本地凭证换成新 token，不用再刷新。
-  const latest = loadClientAuth();
-  if (latest && latest.token !== failedToken) return latest;
+async function performRefresh(failedToken: string): Promise<ClientAuth | null> {
   try {
     const data = await request<ClientAuth>("POST", "/api/client/refresh", {}, undefined, {
       auth: false,
@@ -146,14 +145,32 @@ async function refreshClientAuth(failedToken: string): Promise<ClientAuth | null
       !data.clientId ||
       !data.token
     ) {
-      return null;
+      throw new ApiClientError("客户端刷新响应无效", 502);
     }
     const auth = { clientId: data.clientId, token: data.token };
     saveClientAuth(auth);
     return auth;
-  } catch {
-    return null;
+  } catch (err) {
+    // 只有刷新接口明确表示凭证失效时才返回 null 让调用方重新注册；
+    // 网络错误、超时、429、5xx 等瞬时故障必须抛出并保留原凭证，避免丢失提醒归属。
+    if (err instanceof ApiClientError && (err.status === 401 || err.status === 403)) return null;
+    throw err;
   }
+}
+
+/** 401 时刷新客户端 token（服务端允许过期 token 换取新 token）；瞬时失败抛错，凭证失效返回 null。 */
+async function refreshClientAuth(failedToken: string): Promise<ClientAuth | null> {
+  // 如果并发请求已经把本地凭证换成新 token，不用再刷新。
+  const latest = loadClientAuth();
+  if (latest && latest.token !== failedToken) return latest;
+  // 同一旧 token 的并发 401 共用一次刷新请求，避免反复消耗共享的 refresh 限流桶。
+  const pending = refreshPromises.get(failedToken);
+  if (pending) return pending;
+  const promise = performRefresh(failedToken).finally(() => {
+    if (refreshPromises.get(failedToken) === promise) refreshPromises.delete(failedToken);
+  });
+  refreshPromises.set(failedToken, promise);
+  return promise;
 }
 
 let demoEnabled = false;
@@ -208,12 +225,13 @@ export async function request<T>(
   }
 
   // 客户端令牌过期/轮换：优先用原 token 调刷新接口，保留同一 clientId（服务端提醒归属不变）。
-  // 只有刷新失败才清理本地凭证并重新注册。并发 401 时若其他请求已换到新 token，直接重试即可。
+  // 只有刷新接口明确返回 401/403 才清理凭证并重新注册；瞬时故障抛错并保留原凭证。
+  // 并发 401 时若其他请求已换到新 token，直接重试即可。
   if (options.auth && res.status === 401 && !options.retried) {
     const latest = loadClientAuth();
-    if (!auth || !latest || latest.token === auth.token) {
-      const refreshed = auth ? await refreshClientAuth(auth.token) : null;
-      if (!refreshed) clearClientAuth(auth?.token);
+    if (auth && latest && latest.token === auth.token) {
+      const refreshed = await refreshClientAuth(auth.token);
+      if (!refreshed) clearClientAuth(auth.token);
     }
     return request<T>(method, path, params, payload, {
       auth: true,

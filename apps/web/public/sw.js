@@ -157,17 +157,22 @@ self.addEventListener("message", (event) => {
     const endpoint = typeof event.data.endpoint === "string" ? event.data.endpoint : "";
     event.waitUntil(
       (async () => {
-        if (!endpoint) return;
-        const pending = await kvGet(PENDING_REFRESH_KEY).catch(() => undefined);
-        const pendingEndpoint =
-          pending && pending.subscription && typeof pending.subscription.endpoint === "string"
-            ? pending.subscription.endpoint
-            : "";
-        // 只清理与页面刚刚成功同步的同一个订阅；若期间又发生了订阅轮换，
-        // pending 里保存的是更新的订阅，必须保留给后续重试。
-        if (pendingEndpoint && pendingEndpoint === endpoint) {
-          await kvDelete(PENDING_REFRESH_KEY).catch(() => undefined);
+        // 兼容旧页面发来的无 endpoint 消息：用浏览器当前订阅地址作为匹配依据。
+        let matchEndpoint = endpoint;
+        if (!matchEndpoint) {
+          try {
+            const current = await self.registration.pushManager.getSubscription();
+            matchEndpoint = current && typeof current.endpoint === "string" ? current.endpoint : "";
+          } catch {
+            matchEndpoint = "";
+          }
         }
+        if (!matchEndpoint) return;
+        // 在同一读写事务内重读并比较 endpoint 后再删除，避免 check-then-delete
+        // 竞态误删期间新写入的订阅轮换记录。
+        await deletePendingRefreshIf(
+          (pending) => pendingEndpointOf(pending) === matchEndpoint
+        ).catch(() => undefined);
       })()
     );
     return;
@@ -274,6 +279,75 @@ function kvDelete(key) {
   );
 }
 
+function pendingEndpointOf(pending) {
+  return pending &&
+    typeof pending === "object" &&
+    pending.subscription &&
+    typeof pending.subscription.endpoint === "string"
+    ? pending.subscription.endpoint
+    : "";
+}
+
+function sameSubscriptionPayload(a, b) {
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  const as = a.subscription;
+  const bs = b.subscription;
+  if (!as || !bs || typeof as !== "object" || typeof bs !== "object") return false;
+  const ak = as.keys;
+  const bk = bs.keys;
+  if (!ak || !bk || typeof ak !== "object" || typeof bk !== "object") return false;
+  return (
+    as.endpoint === bs.endpoint &&
+    ak.p256dh === bk.p256dh &&
+    ak.auth === bk.auth &&
+    (a.oldEndpoint || "") === (b.oldEndpoint || "")
+  );
+}
+
+/** 在同一 IndexedDB 读写事务中重读 pending，仅当仍匹配快照时才删除（原子 CAS）。 */
+function deletePendingRefreshIf(predicate) {
+  return openPwaDb().then(
+    (db) =>
+      new Promise((resolve, reject) => {
+        const tx = db.transaction(PWA_STORE, "readwrite");
+        const store = tx.objectStore(PWA_STORE);
+        let deleted = false;
+        let request;
+        try {
+          request = store.get(PENDING_REFRESH_KEY);
+        } catch (err) {
+          db.close();
+          reject(err);
+          return;
+        }
+        request.onsuccess = () => {
+          let matches = false;
+          try {
+            matches = Boolean(predicate(request.result));
+          } catch {
+            matches = false;
+          }
+          if (matches) {
+            store.delete(PENDING_REFRESH_KEY);
+            deleted = true;
+          }
+        };
+        tx.oncomplete = () => {
+          db.close();
+          resolve(deleted);
+        };
+        tx.onerror = () => {
+          db.close();
+          reject(tx.error || request.error || new Error("删除失败"));
+        };
+        tx.onabort = () => {
+          db.close();
+          reject(tx.error || new Error("删除中止"));
+        };
+      })
+  );
+}
+
 function urlBase64ToUint8Array(value) {
   const padding = "=".repeat((4 - (value.length % 4)) % 4);
   const base64 = (value + padding).replace(/-/g, "+").replace(/_/g, "/");
@@ -289,9 +363,11 @@ function notifyClients(message) {
   });
 }
 
-async function refreshClientAuthInSw() {
+async function refreshClientAuthInSw(failedToken) {
   const auth = await kvGet("clientAuth");
   if (!auth || typeof auth.token !== "string" || !auth.token) return null;
+  // 其他上下文/上一次尝试可能已把新 token 写入 IDB：直接复用，避免重复刷新。
+  if (failedToken && auth.token !== failedToken) return auth;
   const response = await fetch("/api/client/refresh", {
     method: "POST",
     headers: { Accept: "application/json", Authorization: "Bearer " + auth.token }
@@ -320,32 +396,47 @@ async function refreshClientAuthInSw() {
 }
 
 async function sendSubscriptionRefresh(payload, token, allowRefresh = true) {
+  let currentToken = token;
   let response = await fetch(REFRESH_ENDPOINT, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      Authorization: "Bearer " + token
+      Authorization: "Bearer " + currentToken
     },
     body: JSON.stringify(payload)
   });
   if (response.status === 401 && allowRefresh) {
-    const refreshed = await refreshClientAuthInSw();
+    const refreshed = await refreshClientAuthInSw(currentToken);
     if (!refreshed) {
       const error = new Error("客户端令牌已过期且刷新失败");
       error.authUnavailable = true;
+      error.currentToken = currentToken;
       throw error;
     }
+    currentToken = refreshed.token;
     response = await fetch(REFRESH_ENDPOINT, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: "Bearer " + refreshed.token
+        Authorization: "Bearer " + currentToken
       },
       body: JSON.stringify(payload)
     });
+    if (response.status === 401) {
+      // 已用刷新后的新 token 重试仍 401，继续刷新只会形成循环；保留 pending 等页面恢复。
+      const error = new Error("刷新后的客户端令牌仍被拒绝，停止重试");
+      error.authUnavailable = true;
+      error.currentToken = currentToken;
+      throw error;
+    }
   }
-  if (!response.ok) throw new Error("更新服务端推送订阅失败（" + response.status + "）");
-  return response;
+  if (!response.ok) {
+    const error = new Error("更新服务端推送订阅失败（" + response.status + "）");
+    // 调用方随后重试时必须使用刷新后的 token，避免拿旧 token 再次 401 重复刷新。
+    error.currentToken = currentToken;
+    throw error;
+  }
+  return currentToken;
 }
 
 function wait(ms) {
@@ -354,13 +445,17 @@ function wait(ms) {
 
 /** 带有限退避重试地同步新订阅；失败后由调用方持久化 pending 等待下次重试。 */
 async function sendSubscriptionRefreshWithRetry(payload, token) {
+  let currentToken = token;
   let lastError;
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
-      await sendSubscriptionRefresh(payload, token);
+      await sendSubscriptionRefresh(payload, currentToken);
       return;
     } catch (err) {
       lastError = err;
+      if (err && typeof err.currentToken === "string" && err.currentToken) {
+        currentToken = err.currentToken;
+      }
       // 令牌无法刷新时重试没有意义，保留 pending 等页面打开后恢复会话。
       if (err && err.authUnavailable) throw err;
       if (attempt < 2) await wait(300 * (attempt + 1));
@@ -382,7 +477,8 @@ async function retryPendingRefresh() {
   } catch {
     return false;
   }
-  await kvDelete(PENDING_REFRESH_KEY);
+  // 只删除本次发送的快照；发送期间若又写入新的轮换 pending，必须保留。
+  await deletePendingRefreshIf((current) => sameSubscriptionPayload(current, payload));
   await notifyClients({ type: "pushsubscriptionchange", synced: true });
   return true;
 }
@@ -439,7 +535,10 @@ async function handlePushSubscriptionChange(event) {
     await notifyClients({ type: "pushsubscriptionchange", synced: false });
     throw err;
   }
-  await kvDelete(PENDING_REFRESH_KEY).catch(() => undefined);
+  // 只清理与本次成功同步内容完全一致的 pending，避免覆盖期间的并发轮换。
+  await deletePendingRefreshIf((current) => sameSubscriptionPayload(current, payload)).catch(
+    () => undefined
+  );
   await notifyClients({ type: "pushsubscriptionchange", synced: true });
 }
 

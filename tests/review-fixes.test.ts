@@ -29,7 +29,7 @@ import { generateVapidKeys, toBase64Url } from "../packages/server/src/webpush.t
 import type { PushSendResult } from "../packages/server/src/webpush.ts";
 import { createApp } from "../packages/server/src/app.ts";
 import * as routes from "../packages/server/src/routes.ts";
-import { ApiClientError, request } from "../apps/web/src/api.ts";
+import { ApiClientError, clearClientAuth, getClientAuth, request } from "../apps/web/src/api.ts";
 import { reminderOptionsForOrder } from "../apps/web/src/lib/reminderOptions.ts";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -791,7 +791,7 @@ test("HTTP 静态资源：缺失带扩展名资源返回 404，无扩展名前�
   }
 });
 
-test("routes.lineDetail 缓存：区分城市/方向，geo 变化复用同一缓存且只调一次上游", async () => {
+test("routes.lineDetail 缓存：区分城市/方向，geo 变化复用同一缓存且剔除依赖坐标的距离字段", async () => {
   let calls = 0;
   const seenGeo: unknown[] = [];
   const client = {
@@ -800,12 +800,30 @@ test("routes.lineDetail 缓存：区分城市/方向，geo 变化复用同一缓
       seenGeo.push(params.geo);
       return {
         line: { lineId: "L1", name: "38路", startSn: "A", endSn: "B", state: 0, desc: "" },
-        stations: [],
-        buses: [],
+        stations: [
+          {
+            sId: "s-1",
+            sn: "A站",
+            order: 1,
+            lat: 24.1,
+            lng: 113.1,
+            distanceToSp: 123,
+            physicalStId: "p-1"
+          }
+        ],
+        buses: [
+          {
+            busId: "b-1",
+            order: 4,
+            distance: 80,
+            distanceToSc: 120,
+            plate: "粤F12345"
+          }
+        ],
         targetOrder: 5,
-        predictionText: "",
+        predictionText: "即将到站",
         depDesc: "",
-        realData: false
+        realData: true
       };
     }
   } as unknown as ChelaileClient;
@@ -824,6 +842,16 @@ test("routes.lineDetail 缓存：区分城市/方向，geo 变化复用同一缓
   assert.equal(second.cached, true);
   assert.deepEqual(seenGeo, [{ lat: 24.1, lng: 113.1 }]);
   assert.deepEqual(second.data, first.data);
+
+  const detail = first.data as {
+    stations: Array<Record<string, unknown>>;
+    buses: Array<Record<string, unknown>>;
+  };
+  assert.equal("distanceToSp" in detail.stations[0], false, "站点距离依赖请求坐标，不能进入共享缓存响应");
+  assert.equal("distanceToSc" in detail.buses[0], false, "到站距离依赖请求坐标，不能进入共享缓存响应");
+  assert.equal("distance" in detail.buses[0], false, "车辆距离依赖请求坐标，不能进入共享缓存响应");
+  assert.equal(detail.buses[0].plate, "粤F12345", "非坐标字段应保留");
+  assert.equal(detail.stations[0].sn, "A站", "非坐标字段应保留");
 
   await routes.lineDetail(ctx, "241", { ...base, direction: "1", geo: { lat: 24.1, lng: 113.1 } });
   assert.equal(calls, 2, "方向不同必须分开缓存");
@@ -890,5 +918,201 @@ test("ReminderEngine：检查/发送期间被删除或过期的提醒不会误�
     assert.equal(store.reminders.some((r) => r.id === deletedDuringSend.id), false, "发送期间删除的记录不能被写回");
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+
+test("RateLimiter：Retry-After 按 bucket 窗口/最早释放时间计算，而非固定 60 秒", () => {
+  let now = 10_000_000;
+  const rules = {
+    register: { limit: 100, windowMs: 60 * 60_000 },
+    pushTest: { limit: 100, windowMs: 60_000 },
+    refresh: { limit: 100, windowMs: 60_000 },
+    read: { limit: 100, windowMs: 60_000 },
+    write: { limit: 100, windowMs: 60_000 }
+  };
+  const limiter = new RateLimiter(rules, () => now, 2);
+  assert.equal(limiter.check("register", "ip-a").allowed, true);
+  assert.equal(limiter.check("register", "ip-b").allowed, true);
+  const blocked = limiter.check("register", "ip-c");
+  assert.equal(blocked.allowed, false);
+  assert.equal(blocked.retryAfterSeconds, 3600, "register 桶按 1 小时窗口计算 Retry-After");
+
+  now += 1_000;
+  const laterBlocked = limiter.check("register", "ip-c");
+  assert.equal(laterBlocked.allowed, false);
+  assert.equal(laterBlocked.retryAfterSeconds, 3599, "随时间推进应给出剩余窗口而非固定 60 秒");
+
+  limiter.reset();
+  now = 20_000_000;
+  assert.equal(limiter.check("read", "ip-a").allowed, true);
+  assert.equal(limiter.check("read", "ip-b").allowed, true);
+  const readBlocked = limiter.check("read", "ip-c");
+  assert.equal(readBlocked.allowed, false);
+  assert.equal(readBlocked.retryAfterSeconds, 60, "read 桶按 60 秒窗口计算 Retry-After");
+});
+
+test("API 客户端：刷新遇到 429/5xx/网络异常时保留原凭证且不重新注册", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalWindow = (globalThis as { window?: unknown }).window;
+  const originalLocalStorageDescriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const storage = new Map<string, string>();
+  (globalThis as { window?: unknown }).window = {
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis)
+  };
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    writable: true,
+    value: {
+      getItem(key: string) {
+        return storage.get(key) ?? null;
+      },
+      setItem(key: string, value: string) {
+        storage.set(key, value);
+      },
+      removeItem(key: string) {
+        storage.delete(key);
+      }
+    }
+  });
+  const oldAuth = JSON.stringify({ clientId: "c-keep", token: "old.token" });
+  try {
+    for (const mode of ["429", "503", "network"] as const) {
+      clearClientAuth();
+      storage.set("chelaile.clientAuth", oldAuth);
+      let refreshCalls = 0;
+      let registerCalls = 0;
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const auth = ((init?.headers ?? {}) as Record<string, string>).Authorization;
+        if (url.endsWith("/api/reminders")) {
+          if (auth === "Bearer old.token") {
+            return new Response(JSON.stringify({ ok: false, error: "未授权" }), { status: 401 });
+          }
+          throw new Error("不应使用未预期 token 请求提醒: " + auth);
+        }
+        if (url.endsWith("/api/client/refresh")) {
+          refreshCalls += 1;
+          assert.equal(auth, "Bearer old.token");
+          if (mode === "network") throw new Error("network down");
+          return new Response(JSON.stringify({ ok: false, error: "临时失败" }), {
+            status: Number(mode)
+          });
+        }
+        if (url.endsWith("/api/client/register")) {
+          registerCalls += 1;
+          return new Response(JSON.stringify({ ok: true, data: { clientId: "c-new", token: "new.token" } }), {
+            status: 201
+          });
+        }
+        throw new Error("unexpected fetch " + url);
+      }) as typeof fetch;
+
+      await assert.rejects(
+        request("GET", "/api/reminders", {}, undefined, { auth: true }),
+        (err: unknown) =>
+          err instanceof ApiClientError &&
+          err.status === (mode === "network" ? 0 : Number(mode))
+      );
+      assert.equal(refreshCalls, 1);
+      assert.equal(registerCalls, 0, mode + " 瞬态失败不应重新注册丢失 clientId");
+      assert.equal(storage.get("chelaile.clientAuth"), oldAuth, mode + " 后本地凭证必须保持不变");
+      assert.deepEqual(getClientAuth(), { clientId: "c-keep", token: "old.token" });
+    }
+  } finally {
+    clearClientAuth();
+    globalThis.fetch = originalFetch;
+    if (originalWindow === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = originalWindow;
+    if (originalLocalStorageDescriptor) {
+      Object.defineProperty(globalThis, "localStorage", originalLocalStorageDescriptor);
+    } else {
+      delete (globalThis as unknown as Record<string, unknown>).localStorage;
+    }
+  }
+});
+
+test("API 客户端：并发 401 共用一次刷新请求并复用新 token", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalWindow = (globalThis as { window?: unknown }).window;
+  const originalLocalStorageDescriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const storage = new Map<string, string>();
+  (globalThis as { window?: unknown }).window = {
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis)
+  };
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    writable: true,
+    value: {
+      getItem(key: string) {
+        return storage.get(key) ?? null;
+      },
+      setItem(key: string, value: string) {
+        storage.set(key, value);
+      },
+      removeItem(key: string) {
+        storage.delete(key);
+      }
+    }
+  });
+  try {
+    clearClientAuth();
+    storage.set("chelaile.clientAuth", JSON.stringify({ clientId: "c-keep", token: "old.token" }));
+    let refreshCalls = 0;
+    let registerCalls = 0;
+    let reminderCalls = 0;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const auth = ((init?.headers ?? {}) as Record<string, string>).Authorization;
+      if (url.endsWith("/api/reminders")) {
+        reminderCalls += 1;
+        if (auth === "Bearer old.token") {
+          return new Response(JSON.stringify({ ok: false, error: "未授权" }), { status: 401 });
+        }
+        if (auth === "Bearer new.token") {
+          return new Response(JSON.stringify({ ok: true, data: { reminders: [] } }), { status: 200 });
+        }
+        throw new Error("unexpected auth " + auth);
+      }
+      if (url.endsWith("/api/client/refresh")) {
+        refreshCalls += 1;
+        assert.equal(auth, "Bearer old.token");
+        await sleep(30);
+        return new Response(JSON.stringify({ ok: true, data: { clientId: "c-keep", token: "new.token" } }), {
+          status: 200
+        });
+      }
+      if (url.endsWith("/api/client/register")) {
+        registerCalls += 1;
+        return new Response(JSON.stringify({ ok: true, data: { clientId: "c-new", token: "reg.token" } }), {
+          status: 201
+        });
+      }
+      throw new Error("unexpected fetch " + url);
+    }) as typeof fetch;
+
+    const results = await Promise.all(
+      Array.from({ length: 4 }, () =>
+        request<{ reminders: unknown[] }>("GET", "/api/reminders", {}, undefined, { auth: true })
+      )
+    );
+    for (const result of results) assert.deepEqual(result, { reminders: [] });
+    assert.equal(refreshCalls, 1, "同一旧 token 的并发 401 只应刷新一次");
+    assert.equal(registerCalls, 0, "刷新成功不应重新注册");
+    assert.ok(reminderCalls >= 4, "每个请求都应重试一次原接口");
+    assert.equal(storage.get("chelaile.clientAuth"), JSON.stringify({ clientId: "c-keep", token: "new.token" }));
+    assert.deepEqual(getClientAuth(), { clientId: "c-keep", token: "new.token" });
+  } finally {
+    clearClientAuth();
+    globalThis.fetch = originalFetch;
+    if (originalWindow === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = originalWindow;
+    if (originalLocalStorageDescriptor) {
+      Object.defineProperty(globalThis, "localStorage", originalLocalStorageDescriptor);
+    } else {
+      delete (globalThis as unknown as Record<string, unknown>).localStorage;
+    }
   }
 });

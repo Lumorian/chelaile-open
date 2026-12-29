@@ -9,7 +9,7 @@ Web 端是面向 **iPhone / iOS Safari** 的正式使用形态：不依赖 Mac �
 - 客户端凭证：服务端为浏览器签发随机 `clientId` 与 HMAC 签名的 Bearer token（保存在 `localStorage` 的 `chelaile.clientAuth`），写接口不再通过 URL 传递 `clientId`，日志只记录 pathname。
 - 上下车提醒：
   - **系统 Web Push**：服务端每 15 秒拉取线路实时数据，满足条件后通过 VAPID + RFC 8291 加密推送；即使浏览器在后台或 PWA 被挂起，只要系统允许通知即可收到。
-  - **订阅轮换**：Service Worker 在没有页面打开时收到 `pushsubscriptionchange`，会从 IndexedDB 读取客户端凭证与 VAPID 公钥，自行重新订阅并调用服务端更新提醒上的旧端点。同步遇到 401 时会在 SW 内调用 `/api/client/refresh` 换取同 `clientId` 的新 token 后重试一次；token 无法刷新时不会反复退避重试，而是把新订阅暂存到 IndexedDB，在下次推送、页面消息或页面打开时重试。页面启动时也会同步一次当前订阅并刷新提醒列表，仅在同步的 endpoint 与暂存记录一致时清除待同步项。
+  - **订阅轮换**：Service Worker 在没有页面打开时收到 `pushsubscriptionchange`，会从 IndexedDB 读取客户端凭证与 VAPID 公钥，自行重新订阅并调用服务端更新提醒上的旧端点。同步遇到 401 时会在 SW 内调用 `/api/client/refresh` 换取同 `clientId` 的新 token 后重试一次，后续退避重试沿用刷新后的 token，并优先复用 IndexedDB 中已被其他上下文更新的 token，避免重复刷新；刷新后仍 401 则停止循环，交由页面恢复。token 无法刷新时不会反复退避重试，而是把新订阅暂存到 IndexedDB，在下次 push 事件、SW 再次收到 `pushsubscriptionchange` 或页面下次打开直接同步当前订阅时重试。页面启动时也会同步一次当前订阅并刷新提醒列表；待同步记录的清理在同一个 IndexedDB 读写事务内重读并比较 endpoint/订阅快照（CAS），只有内容仍与本次成功同步结果匹配时才删除，避免覆盖并发发生的新轮换。
   - **跨城市实时数据**：非韶关城市 H5 线路详情只返回静态站点时，协议层会回退到 App 明文 `line!timeTable.action` 合并实时车辆，服务端提醒与浏览器本地提醒都使用该回退。
   - **前台兜底**：浏览器前台时每 15 秒在本地检查一次，回到前台立即检查。
   - 仅在浏览器不支持 Web Push 或通知权限未授予（`PushFallbackError`）时退回本地前台提醒；服务端校验失败、限流或上游请求失败会直接提示错误，不会静默降级。
@@ -123,10 +123,10 @@ npm run build
 
 ### 4. 安全提醒
 
-- 提醒、推送测试与订阅轮换接口需要 `Authorization: Bearer <token>`；首次打开页面自动调用 `POST /api/client/register` 获取服务端签发的 `clientId` 与签名 token，token 仅存于浏览器本地，服务端通过 HMAC 校验归属。token 过期时客户端优先带原 token 调用 `POST /api/client/refresh` 换取同 `clientId` 的新 token（允许 180 天内过期的旧 token 刷新），只有刷新失败才清除凭证并重新注册，避免丢失原 `clientId` 下的提醒归属。
+- 提醒、推送测试与订阅轮换接口需要 `Authorization: Bearer <token>`；首次打开页面自动调用 `POST /api/client/register` 获取服务端签发的 `clientId` 与签名 token，token 仅存于浏览器本地，服务端通过 HMAC 校验归属。token 过期时客户端优先带原 token 调用 `POST /api/client/refresh` 换取同 `clientId` 的新 token（允许 180 天内过期的旧 token 刷新）。同一旧 token 的并发 401 共用一次刷新请求；只有刷新接口明确返回 401/403（凭证失效）才清除本地凭证并重新注册，遇到 429、5xx、超时或网络异常会保留原凭证，避免丢失原 `clientId` 下的提醒归属。
 - 推送订阅端点在服务端校验：仅允许常见推送服务白名单（FCM、Mozilla、Apple、Windows WNS）的 HTTPS 443 端点，拒绝内嵌凭证与任意主机；发起推送时禁用自动重定向，避免 SSRF/请求滥用。`/api/push/test` 不再回显上游或订阅状态细节。
-- 写接口按 IP 限流（创建/删除提醒 30 次/分钟、token 刷新与订阅刷新共用 20 次/分钟、测试推送 10 次/分钟、客户端注册 30 次/小时；普通读接口 240 次/分钟），每个 bucket 独立计数并返回标准 `429` 与 `Retry-After`。token 刷新接口也需要 `Authorization: Bearer <token>` 并单独计数。限流器内存 key 数有上限（默认 10000），达到上限且无法清理过期 key 时对新 key fail-closed 返回 429，不淘汰仍在活跃窗口内的桶，避免大量伪造 IP 挤掉正常用户的限流记录。全局活跃提醒数量受 `CHELAILE_MAX_ACTIVE_TOTAL` 限制；每个客户端最多 10 条活跃提醒、最多保留 100 条非 active 记录，全局最多 `CHELAILE_MAX_TOTAL_REMINDERS` 条。
-- 请求日志只记录 method、pathname、状态码与耗时，不包含查询串、token 或请求头；路径解码失败返回 400，不会打崩服务。`CHELAILE_TRUST_PROXY` 仅在明确处于可信反向代理之后时启用：配置为数字 N 时从 `X-Forwarded-For` 右侧数第 N 项取真实客户端 IP（右侧 N 项由可信代理追加，左侧项可被伪造），并按 `X-Forwarded-Proto` 最右侧协议值校验同源；单层代理设为 `1`，多层代理/CDN 按可信层数调整，避免误伤用户或让客户端伪造 XFF 绕过限流。客户端 token 带 `iat/exp` 过期校验；旧版无 `exp` 的 token 会被拒绝。收到 401 时客户端先通过 `/api/client/refresh` 刷新 token（保留 `clientId`），刷新失败才清理本地凭证并重新注册。
+- 写接口按 IP 限流（创建/删除提醒 30 次/分钟、token 刷新与订阅刷新共用 20 次/分钟、测试推送 10 次/分钟、客户端注册 30 次/小时；普通读接口 240 次/分钟），每个 bucket 独立计数并返回标准 `429` 与 `Retry-After`；其中 token 刷新接口也需要 `Authorization: Bearer <token>`，并与订阅刷新共用同一个 20 次/分钟的 `refresh` 桶，不是单独计数。`Retry-After` 按对应 bucket 的窗口或最早释放名额的时间计算（例如注册桶接近 1 小时）。限流器内存 key 数有上限（默认 10000），达到上限且无法清理过期 key 时对新 key fail-closed 返回 429，不淘汰仍在活跃窗口内的桶，避免大量伪造 IP 挤掉正常用户的限流记录；满载时的全表过期清理按时间节流，最多约每秒一次，避免 CPU 放大。全局活跃提醒数量受 `CHELAILE_MAX_ACTIVE_TOTAL` 限制；每个客户端最多 10 条活跃提醒、最多保留 100 条非 active 记录，全局最多 `CHELAILE_MAX_TOTAL_REMINDERS` 条。
+- 请求日志只记录 method、pathname、状态码与耗时，不包含查询串、token 或请求头；路径解码失败返回 400，不会打崩服务。`CHELAILE_TRUST_PROXY` 仅在明确处于可信反向代理之后时启用：配置为数字 N 时从 `X-Forwarded-For` 右侧数第 N 项取真实客户端 IP（右侧 N 项由可信代理追加，左侧项可被伪造），并按 `X-Forwarded-Proto` 最右侧协议值校验同源；单层代理设为 `1`，多层代理/CDN 按可信层数调整，避免误伤用户或让客户端伪造 XFF 绕过限流。客户端 token 带 `iat/exp` 过期校验；旧版无 `exp` 的 token 会被拒绝。收到 401 时客户端先通过 `/api/client/refresh` 刷新 token（保留 `clientId`）；只有刷新接口明确返回 401/403 才清理本地凭证并重新注册。瞬时限流或服务/网络异常不会清掉凭证。
 - 提醒数据只保存线路信息与订阅端点，不保存账号信息。部署到公网仍建议在 Nginx 层增加额外限流或访问控制。
 
 ## 接口概览
@@ -153,7 +153,7 @@ node --test tests/reminders.test.ts
 npm test
 ```
 
-测试覆盖：提醒判定与输入校验、存储持久化/去重（含跨城市同线路 ID）/全局上限/状态变更落盘、重试与过期、VAPID 密钥与半配置校验、并发首次生成 auth/VAPID 密钥的原子发布与一致性、Web Push 加密发送与端点白名单/重定向防护、非韶关线路详情 App `timeTable` 回退与 `state=-5` 保留、HTTP 鉴权/token 过期与宽限刷新/限流（独立 bucket、fail-closed 容量、多层 XFF、429）/CORS 白名单与预检 `Vary: Origin`/日志脱敏/订阅轮换（仅 active 未过期）/推送测试不回显/畸形 URI 返回 400/静态资源 404 与 SPA 回退区分、线路详情缓存 key 区分城市与方向且不包含经纬度、Service Worker 无页面时自行恢复订阅/401 刷新 token 重试/失败保留 pending 不重复退避/`PUSH_REFRESH_SYNCED` 按 endpoint 精确清理/activate 不阻塞且正确处理缓存与缺失 `index.html`。
+测试覆盖：提醒判定与输入校验、存储持久化/去重（含跨城市同线路 ID）/全局上限/状态变更落盘、重试与过期、VAPID 密钥与半配置校验、并发首次生成 auth/VAPID 密钥的原子发布与一致性、Web Push 加密发送与端点白名单/重定向防护、非韶关线路详情 App `timeTable` 回退与 `state=-5` 保留、HTTP 鉴权/token 过期与宽限刷新/限流（独立 bucket、fail-closed 容量、按窗口计算 `Retry-After`、清理节流、多层 XFF、429）/CORS 白名单与预检 `Vary: Origin`/日志脱敏/订阅轮换（仅 active 未过期）/推送测试不回显/畸形 URI 返回 400/静态资源 404 与 SPA 回退区分、线路详情缓存 key 区分城市与方向且不包含经纬度并剔除上游依赖坐标的距离字段、API 客户端瞬断保留凭证与并发 401 刷新合并、Service Worker 无页面时自行恢复订阅/401 刷新 token 并沿用新 token 重试/刷新后仍 401 不循环/失败保留 pending 不重复退避/`PUSH_REFRESH_SYNCED` 事务内按 endpoint 精确清理/成功同步后 CAS 清理不覆盖并发新轮换/activate 不阻塞且正确处理缓存与缺失 `index.html`。
 
 ## 已知限制
 

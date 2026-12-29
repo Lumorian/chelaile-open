@@ -1,4 +1,4 @@
-import { ChelaileClient, type City, type GeoPoint } from "../../protocol/src/index.ts";
+import { ChelaileClient, type City, type GeoPoint, type LineDetailData } from "../../protocol/src/index.ts";
 import { TtlCache } from "./cache.ts";
 
 /** 各链路的缓存时长：实时类 15s，静态类 30min~6h。 */
@@ -99,11 +99,32 @@ export interface LineDetailParams {
   geo?: GeoPoint;
 }
 
+/** 上游返回的距离字段依赖请求坐标，不能随共享缓存跨用户串用。 */
+function stripGeoDistances(detail: LineDetailData): LineDetailData {
+  const stations = Array.isArray(detail.stations)
+    ? detail.stations.map((station) => {
+        const copy = { ...station };
+        delete copy.distanceToSp;
+        return copy;
+      })
+    : detail.stations;
+  const buses = Array.isArray(detail.buses)
+    ? detail.buses.map((bus) => {
+        const copy = { ...bus };
+        delete copy.distance;
+        delete copy.distanceToSc;
+        return copy;
+      })
+    : detail.buses;
+  return { ...detail, stations, buses };
+}
+
 export async function lineDetail(ctx: RequestContext, cityId: string, p: LineDetailParams) {
   // 缓存 key 用 JSON 编码，避免自由文本里出现冒号造成不同请求撞 key；
   // 同时包含城市与方向，不同城市/上下行数据互不复用。
   // 不把经纬度放入共享缓存 key：坐标由公开接口传入，无限变化会使缓存 key 膨胀
-  // 并放大上游请求。线路实时数据本身与坐标无关，距离字段只用于展示。
+  // 并放大上游请求。上游按坐标计算的距离字段（distance/distanceToSc/distanceToSp）
+  // 会剔除，避免 B 用户命中 A 用户坐标生成的缓存而展示错误距离。
   const key = "detail:" + JSON.stringify([
     cityId,
     String(p.direction),
@@ -114,5 +135,5 @@ export async function lineDetail(ctx: RequestContext, cityId: string, p: LineDet
     p.nextStationName,
     p.lineNo ?? ""
   ]);
-  return wrap(ctx, key, TTL.detail, () => ctx.client.getLineDetail({ ...p, cityId }));
+  return wrap(ctx, key, TTL.detail, async () => stripGeoDistances(await ctx.client.getLineDetail({ ...p, cityId })));
 }
