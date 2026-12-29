@@ -156,6 +156,39 @@ test("HTTP 鉴权：匿名拒绝、token 归属优先于请求体 clientId、不
   }
 });
 
+test("HTTP 重设：取消先提交，迟到的 POST 不能重建或投递，也不能覆盖之后新建的同规则", async (t) => {
+  const ctx = await startApp({});
+  t.after(ctx.close);
+  const { token } = await register(ctx.base);
+  const headers = { Authorization: "Bearer " + token };
+  const url = ctx.base + "/api/reminders";
+  const payload = makePayload();
+  const post = (body: unknown) => fetch(url, { method: "POST", headers, body: JSON.stringify(body) });
+  const original = (await (await post(payload)).json()).data.reminder;
+  const reset = { ...payload, expectedId: original.id, lineName: "更新线路" };
+  const updated = await post(reset);
+  assert.equal(updated.status, 201);
+  assert.equal((await updated.json()).data.reminder.id, original.id);
+  assert.equal((await fetch(url + "/" + original.id, { method: "DELETE", headers })).status, 200);
+  assert.equal((await post(reset)).status, 409);
+  await ctx.store.load();
+  assert.deepEqual(ctx.store.reminders, []);
+  let sends = 0;
+  await new ReminderEngine({
+    store: ctx.store, check: async () => [{ order: 5 }],
+    send: async () => { sends++; return { ok: true, status: 201 }; }
+  }).tick();
+  assert.equal(sends, 0);
+
+  const fresh = (await (await post(payload)).json()).data.reminder;
+  assert.notEqual(fresh.id, original.id);
+  assert.equal((await post(reset)).status, 409);
+  assert.equal((await post({ ...reset, expectedId: fresh.id, stationOrder: 6 })).status, 409);
+  assert.equal((await post({ ...reset, expectedId: "" })).status, 400);
+  await ctx.store.load();
+  assert.deepEqual(ctx.store.reminders.map((r) => [r.id, r.lineName]), [[fresh.id, payload.lineName]]);
+});
+
 test("HTTP 订阅轮换：需要 token，只更新该客户端匹配 oldEndpoint 的提醒", async () => {
   const ctx = await startApp({});
   try {
@@ -412,6 +445,46 @@ for (const reset of [false, true]) {
   });
 }
 
+test("HTTP 前台提醒：上一轮请求晚到 550ms，下一轮仍能捕获 8–26 秒的到站窗口", async (t) => {
+  const start = Date.now();
+  let now = start;
+  t.mock.method(Date, "now", () => now);
+  const client = {
+    async getLineDetail() {
+      const elapsed = now - start;
+      return { buses: [{ order: elapsed < 8000 ? 4 : elapsed < 26000 ? 5 : 6 }] };
+    }
+  } as unknown as ChelaileClient;
+  const ctx = await startApp({ client });
+  t.after(ctx.close);
+  const rule: WebReminder = {
+    id: "local-1", lineId: "L", lineName: "38", cityId: "241", direction: 0,
+    stationName: "A", nextStationName: "B", stationOrder: 5, advance: 0, kind: "board",
+    createdAt: start - 60_000, expiresAt: start + 60_000, mode: "local", status: "active"
+  };
+  let rows: WebReminder[] = [rule];
+  const observed: number[] = [];
+  const alerts: string[] = [];
+  for (const elapsed of [1, 15001, 30001]) {
+    now = start + elapsed;
+    await pollLocalReminders({
+      current: () => rows,
+      change: async (edit) => { rows = edit(rows); },
+      query: async (_, maxAgeMs) => {
+        if (elapsed === 1) now += 550;
+        const res = await fetch(ctx.base + "/api/line/L/detail?cityId=241&targetOrder=5&maxAgeMs=" + maxAgeMs);
+        const { data } = await res.json();
+        observed.push(data.buses[0].order);
+        return data.buses;
+      },
+      notify: async (alert) => { alerts.push(alert.id); }
+    });
+  }
+  assert.deepEqual(observed, [4, 5], "第二轮到站后停止查询");
+  assert.deepEqual(alerts, [rule.id]);
+  assert.equal(rows[0].firedAt, start + 15001);
+});
+
 test("上游 HTTP 503 映射为 502，异常和访问日志均不含坐标、用户或查询参数", async (t) => {
   const { HttpError } = await import("../packages/protocol/src/http.ts");
   const logs: string[] = [];
@@ -433,38 +506,46 @@ test("上游 HTTP 503 映射为 502，异常和访问日志均不含坐标、用
 });
 
 for (const sameEndpoint of [false, true]) {
-  test(`订阅乱序：页面先创建新规则，迟到的 SW ${sameEndpoint ? "同端点换密钥" : "轮换端点"}仍迁移旧规则`, async (t) => {
-    const ctx = await startApp({});
-    t.after(ctx.close);
-    const { token } = await register(ctx.base);
-    const post = (path: string, body: unknown) => fetch(ctx.base + path, {
-      method: "POST", headers: { Authorization: "Bearer " + token }, body: JSON.stringify(body)
+  for (const source of ["SW", "页面启动"]) {
+    test(`订阅乱序：页面先创建新规则，迟到的${source}同步仍迁移旧规则（${sameEndpoint ? "同端点换密钥" : "轮换端点"}）`, async (t) => {
+      const ctx = await startApp({});
+      t.after(ctx.close);
+      const { token } = await register(ctx.base);
+      const post = (path: string, body: unknown) => fetch(ctx.base + path, {
+        method: "POST", headers: { Authorization: "Bearer " + token }, body: JSON.stringify(body)
+      });
+      const old = { ...makeSubscription("a"), version: 11 };
+      const rotation = { ...makeSubscription(sameEndpoint ? "a" : "b"), version: 12 };
+      const latest = { ...rotation, version: 13 };
+      for (const [lineId, subscription] of [["1", old], ["2", latest]] as const) {
+        assert.equal((await post("/api/reminders", makePayload({ lineId, subscription }))).status, 201);
+      }
+      const refresh = async (oldEndpoint?: string, subscription = rotation) => {
+        const res = await post("/api/push/refresh-subscription", { subscription, oldEndpoint });
+        assert.equal(res.status, 200);
+        return (await res.json()).data.updated;
+      };
+      await ctx.store.load();
+      assert.equal(await refresh(makeSubscription("other").endpoint), 0);
+      const endpoint = source === "SW" ? old.endpoint : undefined;
+      if (!endpoint) {
+        assert.equal(await refresh(undefined, { ...rotation, endpoint: makeSubscription("other").endpoint }), 0);
+        assert.equal(await refresh(undefined, { ...rotation, keys: { ...rotation.keys, auth: old.keys.auth } }), 0);
+        assert.equal(await refresh(undefined, { ...rotation, keys: { ...rotation.keys, p256dh: old.keys.p256dh } }), 0);
+      }
+      assert.equal(await refresh(endpoint), 1);
+      assert.equal(await refresh(endpoint), 0);
+      await ctx.store.load();
+      assert.deepEqual(ctx.store.reminders.map((r) => r.subscription), [latest, latest]);
+      await new ReminderEngine({
+        store: ctx.store, check: async () => [{ order: 5 }],
+        send: async (sub) => sub.keys.auth === latest.keys.auth
+          ? { ok: true, status: 201 } : { ok: false, status: 410, gone: true }
+      }).tick();
+      await ctx.store.load();
+      assert.deepEqual(ctx.store.reminders.map((r) => r.status), ["fired", "fired"]);
     });
-    const old = { ...makeSubscription("a"), version: 11 };
-    const rotation = { ...makeSubscription(sameEndpoint ? "a" : "b"), version: 12 };
-    const latest = { ...rotation, version: 13 };
-    for (const [lineId, subscription] of [["1", old], ["2", latest]] as const) {
-      assert.equal((await post("/api/reminders", makePayload({ lineId, subscription }))).status, 201);
-    }
-    const refresh = async (oldEndpoint: string) => {
-      const res = await post("/api/push/refresh-subscription", { subscription: rotation, oldEndpoint });
-      assert.equal(res.status, 200);
-      return (await res.json()).data.updated;
-    };
-    await ctx.store.load();
-    assert.equal(await refresh(makeSubscription("other").endpoint), 0);
-    assert.equal(await refresh(old.endpoint), 1);
-    assert.equal(await refresh(old.endpoint), 0);
-    await ctx.store.load();
-    assert.deepEqual(ctx.store.reminders.map((r) => r.subscription), [latest, latest]);
-    await new ReminderEngine({
-      store: ctx.store, check: async () => [{ order: 5 }],
-      send: async (sub) => sub.keys.auth === latest.keys.auth
-        ? { ok: true, status: 201 } : { ok: false, status: 410, gone: true }
-    }).tick();
-    await ctx.store.load();
-    assert.deepEqual(ctx.store.reminders.map((r) => r.status), ["fired", "fired"]);
-  });
+  }
 
   test(`订阅乱序：SW ${sameEndpoint ? "同端点换密钥" : "轮换端点"}完成后，迟到的页面同步不能回滚订阅`, async (t) => {
     const ctx = await startApp({});

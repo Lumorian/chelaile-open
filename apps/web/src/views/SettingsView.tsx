@@ -90,8 +90,12 @@ export function SettingsView() {
   };
 
   const onCancelReminder = async (record: WebReminder) => {
-    const ok = await cancelReminder(record);
-    if (ok) showToast(record.status === "active" ? "已取消提醒" : "已删除提醒");
+    try {
+      const ok = await cancelReminder(record);
+      if (ok) showToast(record.status === "active" ? "已取消提醒" : "已删除提醒");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "取消提醒失败");
+    }
   };
 
   let pushTitle: string;

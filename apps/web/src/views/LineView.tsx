@@ -198,15 +198,17 @@ export function LineView({ page }: { page: LinePage }) {
         {stations.length === 0 ? <div className="empty">暂无站点数据</div> : null}
       </div>
 
-      <ReminderSheet
-        open={reminderStation !== null}
-        onClose={() => setReminderStation(null)}
-        lineId={page.lineId}
-        lineName={displayLineName}
-        cityId={cityId}
-        direction={0}
-        station={reminderStation}
-      />
+      {reminderStation && (
+        <ReminderSheet
+          key={JSON.stringify([cityId, page.lineId, reminderStation.order, reminderStation.sn])}
+          onClose={() => setReminderStation(null)}
+          lineId={page.lineId}
+          lineName={displayLineName}
+          cityId={cityId}
+          direction={0}
+          station={reminderStation}
+        />
+      )}
 
       <div className="footer-note">
         到站时间仅供参考，实际以车辆运行为准。

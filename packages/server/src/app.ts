@@ -9,6 +9,7 @@ import { HttpError } from "../../protocol/src/http.ts";
 import { TtlCache } from "./cache.ts";
 import * as routes from "./routes.ts";
 import {
+  ReminderConflictError,
   ReminderStore,
   ReminderValidationError,
   validateReminderInput,
@@ -599,11 +600,13 @@ export function createApp(options: AppOptions): BuiltApp {
         status =
           err instanceof BadRequest || err instanceof ReminderValidationError || err instanceof URIError
             ? 400
-            : err instanceof UpstreamError
-              ? err.statusCode
-              : err instanceof ApiError || err instanceof HttpError
-                ? 502
-                : 500;
+            : err instanceof ReminderConflictError
+              ? 409
+              : err instanceof UpstreamError
+                ? err.statusCode
+                : err instanceof ApiError || err instanceof HttpError
+                  ? 502
+                  : 500;
         const body = {
           ok: false,
           error:

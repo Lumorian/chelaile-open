@@ -111,8 +111,10 @@ export async function pollLocalReminders(
   await queue.run(current().filter((r) => r.status === "active" && r.mode === "local"),
     (r) => JSON.stringify([r.cityId, r.lineId, r.lineName, r.direction, r.stationName, r.nextStationName, r.stationOrder]),
     async (group) => {
-      // 同组只查一次，以最近重设的规则为准。传相对时长，避免依赖手机与服务器对时。
-      const since = Math.max(...group.map((r) => r.ruleSetAt ?? r.createdAt));
+      // 查询可能晚于定时器启动，下一轮必须排除上次检查完成时已用过的快照（含同毫秒）。
+      const since = Math.max(...group.map((r) =>
+        Math.max(r.ruleSetAt ?? r.createdAt, (r.lastCheckedAt ?? -1) + 1)
+      ));
       const maxAgeMs = Math.max(0, Date.now() - since);
       let result: Promise<BusInfo[]> | undefined;
       await Promise.all(group.map((r) => check(r, () => result ??= query(r, maxAgeMs))));

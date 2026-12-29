@@ -48,6 +48,7 @@ export interface ReminderRecord {
 }
 
 export interface ReminderInput {
+  expectedId?: string;
   clientId: string;
   subscription: PushSubscriptionRecord;
   lineId: string;
@@ -63,6 +64,7 @@ export interface ReminderInput {
 }
 
 export class ReminderValidationError extends Error {}
+export class ReminderConflictError extends Error {}
 
 export const MAX_ACTIVE_PER_CLIENT = 10;
 export const MAX_ACTIVE_TOTAL = 200;
@@ -153,6 +155,7 @@ export function validateReminderInput(value: unknown, options: { clientId?: stri
   const advanceMin = kind === "alight" ? 1 : 0;
   const advance = asInt(raw.advance, "advance", advanceMin, Math.min(20, stationOrder));
   return {
+    expectedId: raw.expectedId === undefined ? undefined : asString(raw.expectedId, "expectedId", 100),
     clientId: options.clientId !== undefined ? asString(options.clientId, "clientId", 100) : asString(raw.clientId, "clientId", 100),
     subscription,
     lineId: asString(raw.lineId, "lineId", 100),
@@ -168,14 +171,17 @@ export function validateReminderInput(value: unknown, options: { clientId?: stri
   };
 }
 
+function sameSubscription(a: PushSubscriptionRecord, b: PushSubscriptionRecord): boolean {
+  return a.endpoint === b.endpoint && a.keys.p256dh === b.keys.p256dh && a.keys.auth === b.keys.auth;
+}
+
 // 旧客户端的无版本快照只允许更新尚未启用版本号的记录。
 function canReplaceSubscription(current: PushSubscriptionRecord, next: PushSubscriptionRecord): boolean {
   if (current.version === undefined) return true;
   if (next.version === undefined) return false;
   if (current.version !== next.version) return next.version > current.version;
   // 同一请求可能在写盘失败或响应丢失后重试。
-  return current.endpoint === next.endpoint &&
-    current.keys.p256dh === next.keys.p256dh && current.keys.auth === next.keys.auth;
+  return sameSubscription(current, next);
 }
 
 interface ClientSubscription {
@@ -342,6 +348,11 @@ export class ReminderStore {
         r.kind === input.kind &&
         r.advance === input.advance
     );
+    // 在写队列内确认重设目标。期间若被删除或换成同规则的新记录，不能再创建或覆盖。
+    if (input.expectedId !== undefined &&
+        (!existing || existing.id !== input.expectedId || existing.expiresAt <= now)) {
+      throw new ReminderConflictError("原提醒已取消或失效，请确认后重新设置");
+    }
     if (existing) {
       existing.ruleVersion = (existing.ruleVersion ?? 0) + 1;
       existing.subscription = this.latestSubscription(input.clientId, input.subscription, now);
@@ -426,9 +437,8 @@ export class ReminderStore {
   ): number {
     // 即使没有匹配的提醒也要记住已确认版本，防止迟到的创建请求绑定旧端点。
     const latest = this.latestSubscription(clientId, subscription, now);
-    // 页面可能先用新订阅建了另一条规则。迟到的 SW 仍可迁移旧端点，
-    // 但只能使用已确认的最新版本，不能让过时的全量同步改写其他规则。
-    if (latest !== subscription && !oldEndpoint) return 0;
+    // 创建可能先确认更高版本。无旧端点的迟到同步只有在订阅内容完全一致时才能迁移旧规则。
+    if (!oldEndpoint && !sameSubscription(latest, subscription)) return 0;
     let updated = 0;
     for (const r of this.reminders) {
       if (r.clientId !== clientId) continue;

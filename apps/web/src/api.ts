@@ -335,6 +335,7 @@ export interface ServerReminderPayload {
 }
 
 export interface CreateReminderPayload {
+  expectedId?: string;
   subscription: PushSubscriptionPayload;
   lineId: string;
   lineName: string;
