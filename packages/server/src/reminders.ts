@@ -8,6 +8,7 @@ import { createPublicKey, randomBytes } from "node:crypto";
 import { chmod, mkdir, readFile, writeFile, rename } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { BusInfo } from "@chelaile/protocol";
+import { HttpError } from "../../protocol/src/http.ts";
 import { evaluateReminder } from "@chelaile/protocol";
 import type {
   PushMessage,
@@ -164,6 +165,7 @@ export class ReminderStore {
   readonly maxTotalRecords: number;
   reminders: ReminderRecord[] = [];
   private writeChain: Promise<void> = Promise.resolve();
+  private queuedWrite?: Promise<void>;
 
   constructor(filePath: string, options: ReminderStoreOptions = {}) {
     this.filePath = filePath;
@@ -202,14 +204,18 @@ export class ReminderStore {
   }
 
   save(): Promise<void> {
-    const snapshot = JSON.stringify({ version: 1, reminders: this.reminders }, null, 2);
+    // 同一批触发或投递结果共用一次写入。快照生成后再发生的变更排到下一次。
+    if (this.queuedWrite) return this.queuedWrite;
     const target = this.filePath;
     const next = this.writeChain.then(async () => {
+      this.queuedWrite = undefined;
+      const snapshot = JSON.stringify({ version: 1, reminders: this.reminders }, null, 2);
       await mkdir(dirname(target), { recursive: true });
       const tmp = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
       await writeFile(tmp, snapshot, { encoding: "utf8", mode: 0o600 });
       await rename(tmp, target);
     });
+    this.queuedWrite = next;
     this.writeChain = next.catch(() => undefined);
     return next;
   }
@@ -393,6 +399,7 @@ export class ReminderEngine {
   private persistedCheckAt = new Map<string, number>();
   private timer: NodeJS.Timeout | undefined;
   private ticking = false;
+  private readonly rounds = new Set<Promise<void>>();
   private readonly scheduled = new Set<ReminderRecord>();
   private readonly waiting: Array<() => void> = [];
   private sending = 0;
@@ -409,14 +416,21 @@ export class ReminderEngine {
     this.timer.unref?.();
   }
 
-  stop(): void {
+  async stop(): Promise<void> {
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
+    // 查询与投递可以跨轮重叠，退出时须等待所有轮次的投递结果写完。
+    await Promise.all(this.rounds);
   }
 
-  /** 执行一轮检查（测试可直接调用）。 */
-  async tick(): Promise<void> {
-    if (this.ticking) return;
+  tick(): Promise<void> {
+    if (this.ticking) return Promise.resolve();
+    const round = this.runRound().finally(() => this.rounds.delete(round));
+    this.rounds.add(round);
+    return round;
+  }
+
+  private async runRound(): Promise<void> {
     this.ticking = true;
     const now = (this.deps.now ?? Date.now)();
     let dirty = this.deps.store.prune(now);
@@ -459,13 +473,10 @@ export class ReminderEngine {
       // 查询完成即可开始下一轮。投递跨轮共享限额，同一记录只允许排队一次。
       this.ticking = false;
     }
-    if (deliveries.length) {
-      await Promise.all(deliveries);
-      await this.save();
-    }
+    await Promise.all(deliveries);
   }
 
-  private async save(): Promise<void> {
+  private async save(): Promise<boolean> {
     const checked = new Map<string, number>();
     for (const r of this.deps.store.reminders) {
       if (r.lastCheckedAt !== undefined) checked.set(r.id, r.lastCheckedAt);
@@ -473,8 +484,10 @@ export class ReminderEngine {
     try {
       await this.deps.store.save();
       this.persistedCheckAt = checked;
+      return true;
     } catch (err) {
       this.log(`保存提醒失败：${String(err)}`);
+      return false;
     }
   }
 
@@ -497,7 +510,7 @@ export class ReminderEngine {
     try {
       buses = await check(current);
     } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err);
+      const detail = err instanceof HttpError ? err.summary : err instanceof Error ? err.message : String(err);
       const message = "线路实时数据检查失败";
       if (current.lastError !== message) {
         current.lastError = message;
@@ -534,11 +547,17 @@ export class ReminderEngine {
     // 锁定本次到站事件。车辆过站后仍投递相同内容，重启后也无需重新判定。
     current.pendingDelivery = { triggeredAt: nowFn(), message };
     current.lastError = undefined;
-    return true;
+    // 由 scheduleDelivery 立即持久化，不等其他线路查完。
+    return false;
   }
 
   private async scheduleDelivery(record: ReminderRecord): Promise<void> {
     this.scheduled.add(record);
+    // 先确保事件可恢复，再进入限流队列。落盘失败时保留待投递状态，下一轮重试。
+    if (!(await this.save())) {
+      this.scheduled.delete(record);
+      return;
+    }
     if (this.sending >= PUSH_CONCURRENCY) {
       await new Promise<void>((resolve) => this.waiting.push(resolve));
     } else {
@@ -546,6 +565,7 @@ export class ReminderEngine {
     }
     try {
       await this.deliver(record);
+      await this.save();
     } catch (err) {
       this.log(`提醒投递异常：${record.id} ${safeLogText(String(err))}`);
     } finally {

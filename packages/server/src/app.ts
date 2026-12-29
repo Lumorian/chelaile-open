@@ -5,6 +5,7 @@ import { readFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { extname, join, resolve, sep } from "node:path";
 import { ApiError, type ChelaileClient } from "../../protocol/src/index.ts";
+import { HttpError } from "../../protocol/src/http.ts";
 import { TtlCache } from "./cache.ts";
 import * as routes from "./routes.ts";
 import {
@@ -597,7 +598,7 @@ export function createApp(options: AppOptions): BuiltApp {
             ? 400
             : err instanceof UpstreamError
               ? err.statusCode
-              : err instanceof ApiError
+              : err instanceof ApiError || err instanceof HttpError
                 ? 502
                 : 500;
         const body = {
@@ -617,7 +618,8 @@ export function createApp(options: AppOptions): BuiltApp {
           code: err instanceof ApiError ? err.status : undefined
         };
         if (logEnabled && status >= 500 && !(err instanceof ApiError)) {
-          logger(`API 异常 ${path}: ${(err instanceof Error ? err.message : String(err)).replace(/[\r\n]+/g, " ").slice(0, 300)}`);
+          const detail = err instanceof HttpError ? err.summary : err instanceof Error ? err.message : String(err);
+          logger(`API 异常 ${path}: ${detail.replace(/[\r\n]+/g, " ").slice(0, 300)}`);
         }
         sendJson(res, status, body);
       } finally {

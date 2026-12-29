@@ -6,7 +6,7 @@ import type { WebReminder, ReminderAlert } from "../apps/web/src/store.tsx";
 
 function local(lineId: string): WebReminder {
   return {
-    id: "local-" + lineId, lineId, lineName: lineId, cityId: "241", direction: 0,
+    id: "local-" + lineId, ruleVersion: crypto.randomUUID(), lineId, lineName: lineId, cityId: "241", direction: 0,
     stationName: "A站", nextStationName: "B站", stationOrder: 8, advance: 0, kind: "board",
     createdAt: Date.now(), expiresAt: Date.now() + 60_000, status: "active", mode: "local"
   };
@@ -196,4 +196,32 @@ test("两个标签页同时到站只发一次系统通知，已读状态同步",
   assert.equal(alert?.id, "local-A");
   await b.change((list) => dismissAlert(list, alert!));
   assert.equal(firstAlert(a.current()), null);
+});
+
+test("跨页检查失败不丢弃另一页已经查到的到站结果", async (t) => {
+  const legacy = local("A");
+  delete legacy.ruleVersion;
+  const { open, notifications } = sharedTabs(t, [legacy]);
+  const a = open(), b = open();
+  await a.poll(async () => {
+    await b.poll(async () => { throw new Error("offline"); });
+    assert.equal(a.current()[0].lastError, "offline");
+    return [{ order: 8 }];
+  });
+  const latest = open().current();
+  assert.equal(latest[0].status, "fired");
+  assert.equal(latest[0].lastError, undefined);
+  assert.equal(firstAlert(latest)?.id, "local-A");
+  assert.deepEqual(notifications, ["local-A"]);
+});
+
+test("同一 ID 的规则重设后，旧查询不能触发新版本", async (t) => {
+  const { open, notifications } = sharedTabs(t, [{ ...local("A"), ruleVersion: "first" }]);
+  const a = open(), b = open();
+  await a.poll(async () => {
+    await b.change(([record]) => [{ ...record, ruleVersion: "second" }]);
+    return [{ order: 8 }];
+  });
+  assert.equal(a.current()[0].status, "active");
+  assert.deepEqual(notifications, []);
 });

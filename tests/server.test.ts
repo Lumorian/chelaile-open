@@ -346,3 +346,23 @@ test("HTTP 线路详情缓存：key 区分城市与方向，同一请求命中�
     await ctx.close();
   }
 });
+
+test("上游 HTTP 503 映射为 502，异常和访问日志均不含坐标、用户或查询参数", async (t) => {
+  const { HttpError } = await import("../packages/protocol/src/http.ts");
+  const logs: string[] = [];
+  const query = "?lat=24.813761&lng=113.591965&userId=private-id";
+  const fail = async () => { throw new HttpError(503, "https://example.org/upstream" + query); };
+  const client = { getNearbyLines: fail, getLineDetail: fail, locateCity: fail } as unknown as ChelaileClient;
+  const ctx = await startApp({ logger: (message) => logs.push(message), client });
+  t.after(ctx.close);
+  const statuses: number[] = [];
+  for (const path of ["/api/nearby/lines", "/api/line/L1/detail", "/api/locate"]) {
+    const res = await fetch(ctx.base + path + query);
+    statuses.push(res.status);
+    assert.deepEqual(await res.json(), { ok: false, error: "上游服务请求失败" });
+  }
+  assert.deepEqual(statuses, [502, 502, 502]);
+  assert.doesNotMatch(logs.join("\n"), /\?|24\.813761|113\.591965|private-id|userId|example\.org/);
+  assert.equal(logs.filter((s) => s.includes("/upstream") && s.includes("503")).length, 3);
+  assert.equal(logs.filter((s) => /^GET \/api\/\S+ 502 \d+ms$/.test(s)).length, 3);
+});

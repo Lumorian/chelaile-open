@@ -57,14 +57,19 @@ interface PollOptions {
 
 export async function pollLocalReminders({ current, change, query, notify }: PollOptions) {
   for (const record of current()) {
-    if (record.status !== "active" || record.mode !== "local" || !current().includes(record)) continue;
+    // 旧版记录没有版本号，首次重设时会取得新版本。检查时间和错误不参与比较。
+    const matches = (r: WebReminder) =>
+      r.id === record.id && r.ruleVersion === record.ruleVersion && r.createdAt === record.createdAt &&
+      r.mode === "local" && r.status === "active";
+    if (!matches(record) || !current().some(matches)) continue;
     // 等待写锁时也可能发生取消、过期、切换模式或同 ID 重建。
     const update = (patch: Partial<WebReminder>) => change((list) => {
-      if (!list.includes(record) || !current().includes(record)) return list;
-      const changes = record.expiresAt > Date.now()
+      const latest = list.find(matches);
+      if (!latest || !current().some(matches)) return list;
+      const changes = latest.expiresAt > Date.now()
         ? patch
         : { status: "expired" as const, lastError: "提醒已过期" };
-      return list.map((r) => r === record ? { ...r, ...changes } : r);
+      return list.map((r) => r === latest ? { ...r, ...changes } : r);
     });
     if (record.expiresAt <= Date.now()) {
       await update({});

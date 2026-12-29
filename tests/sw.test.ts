@@ -431,7 +431,7 @@ test("Service Worker：token 无法刷新时不反复重试，保留 pending 待
   );
 });
 
-test("Service Worker：PUSH_REFRESH_SYNCED 仅清理 endpoint 匹配的 pending，避免覆盖期间的新轮换", async () => {
+test("Service Worker：PUSH_REFRESH_SYNCED 只清理端点和密钥都匹配的待同步订阅", async () => {
   const source = await readFile(
     fileURLToPath(new URL("../apps/web/public/sw.js", import.meta.url)),
     "utf8"
@@ -465,10 +465,10 @@ test("Service Worker：PUSH_REFRESH_SYNCED 仅清理 endpoint 匹配的 pending�
 
   const handler = listeners.get("message");
   assert.ok(handler);
-  const dispatch = async (endpoint: string) => {
+  const dispatch = async (endpoint: string, keys?: { p256dh: string; auth: string }) => {
     const waits: Promise<unknown>[] = [];
     handler({
-      data: { type: "PUSH_REFRESH_SYNCED", endpoint },
+      data: { type: "PUSH_REFRESH_SYNCED", endpoint, subscription: keys && { endpoint, keys } },
       waitUntil(promise: Promise<unknown>) {
         waits.push(promise);
       }
@@ -478,8 +478,15 @@ test("Service Worker：PUSH_REFRESH_SYNCED 仅清理 endpoint 匹配的 pending�
 
   await dispatch("https://fcm.googleapis.com/stale");
   assert.ok(entries.pendingPushRefresh, "页面同步的是旧 endpoint，不能删除更新的 pending");
-  await dispatch("https://fcm.googleapis.com/newer");
-  assert.equal(entries.pendingPushRefresh, undefined, "endpoint 匹配时必须清理 pending");
+  const endpoint = "https://fcm.googleapis.com/newer";
+  await dispatch(endpoint, { p256dh: "old", auth: "newer-auth" });
+  assert.ok(entries.pendingPushRefresh, "旧公钥不能确认新订阅");
+  await dispatch(endpoint, { p256dh: "newer-p256dh", auth: "old" });
+  assert.ok(entries.pendingPushRefresh, "旧 auth 不能确认新订阅");
+  await dispatch(endpoint);
+  assert.ok(entries.pendingPushRefresh, "只有 endpoint 的旧消息无法确认密钥");
+  await dispatch(endpoint, { p256dh: "newer-p256dh", auth: "newer-auth" });
+  assert.equal(entries.pendingPushRefresh, undefined);
 });
 
 test("Service Worker：activate 不等待网络重试；缺少 index.html 也不失败并保留旧缓存", async () => {
@@ -877,7 +884,7 @@ test("Service Worker：刷新成功但新 token 仍 401 时停止循环并保留
   });
 });
 
-test("Service Worker：旧页面发来不带 endpoint 的 PUSH_REFRESH_SYNCED 时按当前浏览器订阅匹配清理", async () => {
+test("Service Worker：旧页面未提供订阅快照时保留待同步记录", async () => {
   const source = await readFile(
     fileURLToPath(new URL("../apps/web/public/sw.js", import.meta.url)),
     "utf8"
@@ -924,5 +931,53 @@ test("Service Worker：旧页面发来不带 endpoint 的 PUSH_REFRESH_SYNCED �
     }
   });
   await Promise.all(waits);
-  assert.equal(entries.pendingPushRefresh, undefined);
+  assert.ok(entries.pendingPushRefresh);
 });
+
+for (const applied of [false, true]) {
+  test(`Service Worker：A→B ${applied ? "响应丢失" : "未送达"}后 B→C 覆盖旧端点，重试不回退`, async () => {
+    const source = await readFile(new URL("../apps/web/public/sw.js", import.meta.url), "utf8");
+    const listeners = new Map<string, (event: unknown) => void>();
+    const entries: Record<string, unknown> = {
+      clientAuth: { clientId: "c-1", token: "token" }, vapidPublicKey: "key"
+    };
+    let server = "A";
+    let online = false;
+    const sent: string[] = [];
+    const sandbox = {
+      indexedDB: fakeIndexedDb(entries),
+      setTimeout: (fn: () => void) => queueMicrotask(fn),
+      fetch: async (_url: string, init: RequestInit) => {
+        const { oldEndpoint, subscription } = JSON.parse(String(init.body));
+        sent.push(subscription.endpoint);
+        const matches = !oldEndpoint || oldEndpoint === server;
+        if ((applied || online) && matches) server = subscription.endpoint;
+        if (!online) throw new Error("offline");
+        return Response.json({ ok: true, data: { updated: Number(matches) } });
+      },
+      self: {
+        addEventListener: (name: string, fn: (event: unknown) => void) => listeners.set(name, fn),
+        clients: { matchAll: async () => [] }
+      }
+    };
+    vm.runInNewContext(source, sandbox);
+    const dispatch = async (name: string, event: object) => {
+      const waits: Promise<unknown>[] = [];
+      listeners.get(name)!({ ...event, waitUntil: (p: Promise<unknown>) => waits.push(p) });
+      await Promise.all(waits);
+    };
+    const rotate = (from: string, endpoint: string) => dispatch("pushsubscriptionchange", {
+      oldSubscription: { endpoint: from },
+      newSubscription: { endpoint, toJSON: () => ({ endpoint, keys: { auth: "auth", p256dh: "key" } }) }
+    });
+    await rotate("A", "B");
+    assert.ok(entries.pendingPushRefresh);
+    online = true;
+    sent.length = 0;
+    await rotate("B", "C");
+    await dispatch("message", { data: { type: "RETRY_PUSH_REFRESH" } });
+    assert.equal(server, "C");
+    assert.ok(sent.every((target) => target === "C"));
+    assert.equal(entries.pendingPushRefresh, undefined);
+  });
+}

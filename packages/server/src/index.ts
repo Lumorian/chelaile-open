@@ -88,10 +88,17 @@ app.server.listen(PORT, HOST, () => {
 const reminderInterval = Number(process.env.CHELAILE_REMINDER_INTERVAL_MS ?? 15_000);
 engine.start(Number.isFinite(reminderInterval) && reminderInterval >= 1000 ? reminderInterval : 15_000);
 
+let closing = false;
 for (const sig of ["SIGINT", "SIGTERM"] as const) {
   process.on(sig, () => {
+    if (closing) return;
+    closing = true;
     console.log("\n正在关闭…");
-    engine.stop();
-    app.server.close(() => process.exit(0));
+    app.server.close();
+    // 关闭监听后让 Node 等待剩余 HTTP 请求和文件写入自然结束。
+    void engine.stop().then(() => store.save()).catch((err) => {
+      console.error("退出时保存提醒失败", err);
+      process.exitCode = 1;
+    });
   });
 }

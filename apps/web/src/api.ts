@@ -43,7 +43,7 @@ export interface ClientAuth {
 }
 
 let cachedAuth: ClientAuth | null = null;
-let authLoaded = false;
+let lastStoredAuth: string | null | undefined;
 let registerPromise: Promise<ClientAuth> | null = null;
 const refreshPromises = new Map<string, Promise<ClientAuth | null>>();
 
@@ -53,28 +53,30 @@ function syncAuthToIdb(auth: ClientAuth): void {
 }
 
 function loadClientAuth(): ClientAuth | null {
-  if (authLoaded) return cachedAuth;
-  authLoaded = true;
+  // storage 事件可能尚未送达。读取共享存储也让已打开的页面立即看到其他页更新的身份。
   try {
     const raw = localStorage.getItem(AUTH_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<ClientAuth> | null;
-    if (parsed && typeof parsed.clientId === "string" && typeof parsed.token === "string" && parsed.clientId && parsed.token) {
+    if (raw === lastStoredAuth) return cachedAuth;
+    lastStoredAuth = raw;
+    const parsed = raw ? JSON.parse(raw) as Partial<ClientAuth> : null;
+    if (!parsed || typeof parsed.clientId !== "string" || typeof parsed.token !== "string" || !parsed.clientId || !parsed.token) {
+      cachedAuth = null;
+    } else if (parsed.token !== cachedAuth?.token || parsed.clientId !== cachedAuth.clientId) {
       cachedAuth = { clientId: parsed.clientId, token: parsed.token };
-      // 修复 localStorage 与 IndexedDB 可能不一致的旧状态。
       syncAuthToIdb(cachedAuth);
     }
   } catch {
-    // 损坏或不可用
+    // 存储不可用时沿用本页凭证。
   }
   return cachedAuth;
 }
 
 function saveClientAuth(auth: ClientAuth): void {
   cachedAuth = auth;
-  authLoaded = true;
   try {
-    localStorage.setItem(AUTH_KEY, JSON.stringify(auth));
+    const raw = JSON.stringify(auth);
+    localStorage.setItem(AUTH_KEY, raw);
+    lastStoredAuth = raw;
   } catch {
     // 隐私模式忽略持久化，仍保留内存 token
   }
@@ -84,13 +86,11 @@ function saveClientAuth(auth: ClientAuth): void {
 /** 清除本地客户端凭证（下次请求会重新注册），同时清掉 SW 的副本。 */
 export function clearClientAuth(expectedToken?: string): void {
   // 仅当当前凭证仍是失败请求使用的那个时才清理，避免并发 401 互相覆盖新 token。
-  if (expectedToken !== undefined && cachedAuth && cachedAuth.token !== expectedToken) return;
+  if (expectedToken !== undefined && loadClientAuth()?.token !== expectedToken) return;
   cachedAuth = null;
-  // 允许之后重新从 localStorage 读取（例如用户/测试写入新凭证）；
-  // 当前 localStorage 已清空，因此正常流程下仍会走重新注册。
-  authLoaded = false;
   try {
     localStorage.removeItem(AUTH_KEY);
+    lastStoredAuth = null;
   } catch {
     // ignore
   }
@@ -119,12 +119,28 @@ async function registerClient(): Promise<ClientAuth> {
   return auth;
 }
 
+async function withAuthLock<T>(run: () => Promise<T>): Promise<T> {
+  // 不支持 Web Locks 的环境仍使用页内共享的 Promise。
+  let entered = false;
+  try {
+    if (navigator.locks) {
+      return await navigator.locks.request(AUTH_KEY, () => {
+        entered = true;
+        return run();
+      });
+    }
+  } catch (err) {
+    if (entered || !(err instanceof DOMException && err.name === "SecurityError")) throw err;
+  }
+  return run();
+}
+
 /** 确保已有服务端签发的客户端 token；首次使用时自动注册。 */
 export async function ensureClientAuth(): Promise<ClientAuth> {
   const existing = loadClientAuth();
   if (existing) return existing;
   if (!registerPromise) {
-    registerPromise = registerClient().finally(() => {
+    registerPromise = withAuthLock(async () => loadClientAuth() ?? registerClient()).finally(() => {
       registerPromise = null;
     });
   }
@@ -166,7 +182,13 @@ async function refreshClientAuth(failedToken: string): Promise<ClientAuth | null
   // 同一旧 token 的并发 401 共用一次刷新请求，避免反复消耗共享的 refresh 限流桶。
   const pending = refreshPromises.get(failedToken);
   if (pending) return pending;
-  const promise = performRefresh(failedToken).finally(() => {
+  const promise = withAuthLock(async () => {
+    const current = loadClientAuth();
+    if (current?.token !== failedToken) return current;
+    const refreshed = await performRefresh(failedToken);
+    if (!refreshed) clearClientAuth(failedToken);
+    return refreshed;
+  }).finally(() => {
     if (refreshPromises.get(failedToken) === promise) refreshPromises.delete(failedToken);
   });
   refreshPromises.set(failedToken, promise);
@@ -230,8 +252,7 @@ export async function request<T>(
   if (options.auth && res.status === 401 && !options.retried) {
     const latest = loadClientAuth();
     if (auth && latest && latest.token === auth.token) {
-      const refreshed = await refreshClientAuth(auth.token);
-      if (!refreshed) clearClientAuth(auth.token);
+      await refreshClientAuth(auth.token);
     }
     return request<T>(method, path, params, payload, {
       auth: true,

@@ -117,7 +117,9 @@ self.addEventListener("push", (event) => {
   event.waitUntil(
     Promise.all([
       self.registration.showNotification(title, options),
-      retryPendingRefresh().catch(() => false)
+      retryPendingRefresh()
+        .then((synced) => synced && notifyClients({ type: "pushsubscriptionchange", synced: true }))
+        .catch(() => false)
     ])
   );
 });
@@ -154,26 +156,13 @@ self.addEventListener("message", (event) => {
     return;
   }
   if (type === "PUSH_REFRESH_SYNCED") {
-    const endpoint = typeof event.data.endpoint === "string" ? event.data.endpoint : "";
+    // 旧页面只有端点，无法证明服务端收到的是本次轮换后的密钥。
+    const snapshot = event.data.subscription;
+    if (!snapshot?.keys) return;
     event.waitUntil(
-      (async () => {
-        // 兼容旧页面发来的无 endpoint 消息：用浏览器当前订阅地址作为匹配依据。
-        let matchEndpoint = endpoint;
-        if (!matchEndpoint) {
-          try {
-            const current = await self.registration.pushManager.getSubscription();
-            matchEndpoint = current && typeof current.endpoint === "string" ? current.endpoint : "";
-          } catch {
-            matchEndpoint = "";
-          }
-        }
-        if (!matchEndpoint) return;
-        // 在同一读写事务内重读并比较 endpoint 后再删除，避免 check-then-delete
-        // 竞态误删期间新写入的订阅轮换记录。
-        await deletePendingRefreshIf(
-          (pending) => pendingEndpointOf(pending) === matchEndpoint
-        ).catch(() => undefined);
-      })()
+      editPendingRefresh((pending) =>
+        sameSubscription(pending?.subscription, snapshot) ? null : pending
+      ).catch(() => undefined)
     );
     return;
   }
@@ -257,95 +246,41 @@ function kvSet(key, value) {
   );
 }
 
-function kvDelete(key) {
-  return openPwaDb().then(
-    (db) =>
-      new Promise((resolve, reject) => {
-        const tx = db.transaction(PWA_STORE, "readwrite");
-        tx.objectStore(PWA_STORE).delete(key);
-        tx.oncomplete = () => {
-          db.close();
-          resolve();
-        };
-        tx.onerror = () => {
-          db.close();
-          reject(tx.error || new Error("删除失败"));
-        };
-        tx.onabort = () => {
-          db.close();
-          reject(tx.error || new Error("删除中止"));
-        };
-      })
-  );
+function sameSubscription(a, b) {
+  return Boolean(a?.endpoint && a.keys?.p256dh && a.keys.auth &&
+    a.endpoint === b?.endpoint && a.keys.p256dh === b.keys?.p256dh && a.keys.auth === b.keys.auth);
 }
 
-function pendingEndpointOf(pending) {
-  return pending &&
-    typeof pending === "object" &&
-    pending.subscription &&
-    typeof pending.subscription.endpoint === "string"
-    ? pending.subscription.endpoint
-    : "";
+// 兼容旧版只记录一个 oldEndpoint 的任务。为空时沿用按客户端同步全部提醒的语义。
+function previousEndpoints(pending) {
+  return pending.oldEndpoints ?? (pending.oldEndpoint ? [pending.oldEndpoint] : []);
 }
 
-function sameSubscriptionPayload(a, b) {
-  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
-  const as = a.subscription;
-  const bs = b.subscription;
-  if (!as || !bs || typeof as !== "object" || typeof bs !== "object") return false;
-  const ak = as.keys;
-  const bk = bs.keys;
-  if (!ak || !bk || typeof ak !== "object" || typeof bk !== "object") return false;
-  return (
-    as.endpoint === bs.endpoint &&
-    ak.p256dh === bk.p256dh &&
-    ak.auth === bk.auth &&
-    (a.oldEndpoint || "") === (b.oldEndpoint || "")
-  );
+function samePending(a, b) {
+  return sameSubscription(a?.subscription, b?.subscription) &&
+    JSON.stringify(previousEndpoints(a)) === JSON.stringify(previousEndpoints(b));
 }
 
-/** 在同一 IndexedDB 读写事务中重读 pending，仅当仍匹配快照时才删除（原子 CAS）。 */
-function deletePendingRefreshIf(predicate) {
-  return openPwaDb().then(
-    (db) =>
-      new Promise((resolve, reject) => {
-        const tx = db.transaction(PWA_STORE, "readwrite");
-        const store = tx.objectStore(PWA_STORE);
-        let deleted = false;
-        let request;
-        try {
-          request = store.get(PENDING_REFRESH_KEY);
-        } catch (err) {
-          db.close();
-          reject(err);
-          return;
-        }
-        request.onsuccess = () => {
-          let matches = false;
-          try {
-            matches = Boolean(predicate(request.result));
-          } catch {
-            matches = false;
-          }
-          if (matches) {
-            store.delete(PENDING_REFRESH_KEY);
-            deleted = true;
-          }
-        };
-        tx.oncomplete = () => {
-          db.close();
-          resolve(deleted);
-        };
-        tx.onerror = () => {
-          db.close();
-          reject(tx.error || request.error || new Error("删除失败"));
-        };
-        tx.onabort = () => {
-          db.close();
-          reject(tx.error || new Error("删除中止"));
-        };
-      })
-  );
+/** 合并轮换和确认清理都在同一个读写事务中核对最新快照。 */
+async function editPendingRefresh(edit) {
+  const db = await openPwaDb();
+  try {
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(PWA_STORE, "readwrite");
+      const store = tx.objectStore(PWA_STORE);
+      const request = store.get(PENDING_REFRESH_KEY);
+      request.onsuccess = () => {
+        const next = edit(request.result);
+        if (next === request.result) return;
+        if (next) store.put(next, PENDING_REFRESH_KEY);
+        else store.delete(PENDING_REFRESH_KEY);
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = tx.onabort = () => reject(tx.error || new Error("更新待同步订阅失败"));
+    });
+  } finally {
+    db.close();
+  }
 }
 
 function urlBase64ToUint8Array(value) {
@@ -443,14 +378,14 @@ function wait(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/** 带有限退避重试地同步新订阅；失败后由调用方持久化 pending 等待下次重试。 */
-async function sendSubscriptionRefreshWithRetry(payload, token) {
+/** 每次退避后重新确认快照，避免把已被替换的订阅写回服务端。 */
+async function sendSubscriptionRefreshWithRetry(payload, token, pending) {
   let currentToken = token;
   let lastError;
   for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (!samePending(await kvGet(PENDING_REFRESH_KEY), pending)) return null;
     try {
-      await sendSubscriptionRefresh(payload, currentToken);
-      return;
+      return await sendSubscriptionRefresh(payload, currentToken);
     } catch (err) {
       lastError = err;
       if (err && typeof err.currentToken === "string" && err.currentToken) {
@@ -464,22 +399,31 @@ async function sendSubscriptionRefreshWithRetry(payload, token) {
   throw lastError;
 }
 
-/** 重试上次失败或中断的订阅同步；成功则清除 pending。 */
-async function retryPendingRefresh() {
+// 网络投递串行，排队的重试在实际执行时重读最新任务。新轮换无需等网络即可写入 IDB。
+let refreshChain = Promise.resolve();
+function retryPendingRefresh() {
+  const attempt = refreshChain.then(syncPendingRefresh);
+  refreshChain = attempt.catch(() => false);
+  return attempt;
+}
+
+async function syncPendingRefresh() {
   const pending = await kvGet(PENDING_REFRESH_KEY);
-  if (!pending || typeof pending !== "object" || !pending.subscription) return false;
-  const clientAuth = await kvGet("clientAuth");
-  if (!clientAuth || typeof clientAuth.token !== "string" || !clientAuth.token) return false;
-  const payload = { subscription: pending.subscription };
-  if (pending.oldEndpoint) payload.oldEndpoint = pending.oldEndpoint;
+  if (!pending?.subscription) return false;
+  let token = (await kvGet("clientAuth"))?.token;
+  if (!token) return false;
+  const endpoints = previousEndpoints(pending);
   try {
-    await sendSubscriptionRefreshWithRetry(payload, clientAuth.token);
+    // A→B 失败可能是响应丢失。无论服务端还在 A 还是已到 B，都只发送最新的 C。
+    for (const oldEndpoint of endpoints.length ? endpoints : [undefined]) {
+      const payload = { subscription: pending.subscription, oldEndpoint };
+      token = await sendSubscriptionRefreshWithRetry(payload, token, pending);
+      if (!token) return false;
+    }
   } catch {
     return false;
   }
-  // 只删除本次发送的快照；发送期间若又写入新的轮换 pending，必须保留。
-  await deletePendingRefreshIf((current) => sameSubscriptionPayload(current, payload));
-  await notifyClients({ type: "pushsubscriptionchange", synced: true });
+  await editPendingRefresh((current) => samePending(current, pending) ? null : current);
   return true;
 }
 
@@ -525,21 +469,17 @@ async function handlePushSubscriptionChange(event) {
   const authKey = json.keys && json.keys.auth;
   if (!endpoint || !p256dh || !authKey) throw new Error("新推送订阅缺少密钥");
 
-  const payload = { subscription: { endpoint, keys: { p256dh, auth: authKey } } };
-  if (oldEndpoint) payload.oldEndpoint = oldEndpoint;
-  try {
-    await sendSubscriptionRefreshWithRetry(payload, clientAuth.token);
-  } catch (err) {
-    // 持久化待同步订阅，新的 endpoint 不能丢；页面下次打开或 SW 再次激活/收到推送时重试。
-    await kvSet(PENDING_REFRESH_KEY, payload).catch(() => undefined);
-    await notifyClients({ type: "pushsubscriptionchange", synced: false });
-    throw err;
-  }
-  // 只清理与本次成功同步内容完全一致的 pending，避免覆盖期间的并发轮换。
-  await deletePendingRefreshIf((current) => sameSubscriptionPayload(current, payload)).catch(
-    () => undefined
-  );
-  await notifyClients({ type: "pushsubscriptionchange", synced: true });
+  const subscription = { endpoint, keys: { p256dh, auth: authKey } };
+  await editPendingRefresh((pending) => {
+    if (!oldEndpoint) return { subscription };
+    if (!pending?.subscription) return { subscription, oldEndpoint };
+    const previous = previousEndpoints(pending);
+    if (!previous.length) return { subscription };
+    const oldEndpoints = [...new Set([...previous, pending.subscription.endpoint, oldEndpoint])];
+    return { subscription, oldEndpoints };
+  });
+  const synced = await retryPendingRefresh();
+  await notifyClients({ type: "pushsubscriptionchange", synced });
 }
 
 self.addEventListener("pushsubscriptionchange", (event) => {

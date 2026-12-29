@@ -1449,3 +1449,147 @@ test("ReminderEngine：推送服务拒绝请求时停止重试，重设规则后
   await engine.tick();
   assert.equal(sends, 2);
 });
+
+test("两个页面从空存储并发注册只产生一个身份，旧页面能读取其他页更新的凭证", async (t) => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  // Node 22 没有原生 Web Locks，模拟两个页面共享的排他锁。
+  if (!navigator.locks) {
+    let queue = Promise.resolve();
+    Object.defineProperty(navigator, "locks", {
+      configurable: true,
+      value: {
+        request: (_name: string, run: () => Promise<unknown>) => {
+          const result = queue.then(run);
+          queue = result.then(() => undefined, () => undefined);
+          return result;
+        }
+      }
+    });
+    t.after(() => { Reflect.deleteProperty(navigator, "locks"); });
+  }
+  let value: string | null = null;
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: {
+      getItem: () => value,
+      setItem: (_key: string, raw: string) => { value = raw; },
+      removeItem: () => { value = null; }
+    }
+  });
+  Object.assign(globalThis, { window: globalThis });
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, "localStorage", original);
+    else Reflect.deleteProperty(globalThis, "localStorage");
+    Reflect.deleteProperty(globalThis, "window");
+  });
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    assert.equal(url, "/api/client/register");
+    const id = ++calls;
+    await sleep(5);
+    return Response.json({ ok: true, data: { clientId: "c-" + id, token: "token-" + id } });
+  });
+  const a = await import("../apps/web/src/api.ts?tab=a");
+  const b = await import("../apps/web/src/api.ts?tab=b");
+  const [first, second] = await Promise.all([a.ensureClientAuth(), b.ensureClientAuth()]);
+  assert.equal(calls, 1);
+  assert.deepEqual(first, second);
+  const refreshed = { ...first, token: "new-token" };
+  value = JSON.stringify(refreshed);
+  a.clearClientAuth(first.token);
+  assert.deepEqual(b.getClientAuth(), refreshed);
+  assert.deepEqual(await a.ensureClientAuth(), refreshed);
+  assert.equal(calls, 1);
+});
+
+test("其他线路仍在查询时已持久化触发事件和 503 结果，重启后仅重试原消息", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "chelaile-inflight-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, "reminders.json");
+  let now = Date.now();
+  const store = new ReminderStore(file);
+  const first = store.add(makeInput(), now);
+  store.add(makeInput({ lineId: "slow" }), now);
+  await store.save();
+  const held = Promise.withResolvers<void>();
+  const attempted = Promise.withResolvers<void>();
+  let beforeSend: typeof first.pendingDelivery;
+  const engine = new ReminderEngine({
+    store, now: () => now,
+    check: async (r) => {
+      if (r === first) return [{ order: 5 }];
+      await held.promise;
+      return [];
+    },
+    send: async () => {
+      const disk = new ReminderStore(file);
+      await disk.load();
+      beforeSend = disk.reminders[0].pendingDelivery;
+      attempted.resolve();
+      return { ok: false, status: 503 };
+    }
+  });
+  const round = engine.tick();
+  try {
+    await attempted.promise;
+    assert.deepEqual(beforeSend, first.pendingDelivery);
+    const restored = new ReminderStore(file);
+    for (let i = 0; i < 100; i++) {
+      await restored.load();
+      if (restored.reminders[0].lastError) break;
+      await sleep(5);
+    }
+    assert.equal(restored.reminders[0].lastAttemptAt, now);
+    assert.match(restored.reminders[0].lastError ?? "", /重试/);
+    now += 61_000;
+    const checks: string[] = [];
+    const messages: unknown[] = [];
+    await new ReminderEngine({
+      store: restored, now: () => now,
+      check: async (r) => { checks.push(r.lineId); return []; },
+      send: async (_, msg) => { messages.push(msg); return { ok: true, status: 201 }; }
+    }).tick();
+    assert.deepEqual(checks, ["slow"]);
+    assert.deepEqual(messages, [first.pendingDelivery?.message]);
+  } finally {
+    held.resolve();
+    await round;
+  }
+});
+
+test("提醒事件写盘失败时不发送，恢复后只投递原事件，停止时等结果落盘", async () => {
+  const store = new ReminderStore("unused");
+  const record = store.add(makeInput());
+  const writing = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let unavailable = true;
+  store.save = async () => {
+    if (unavailable) throw new Error("disk full");
+    if (record.status === "fired") {
+      writing.resolve();
+      await release.promise;
+    }
+  };
+  let checks = 0, sends = 0;
+  const engine = new ReminderEngine({
+    store,
+    check: async () => { checks++; return [{ order: 5 }]; },
+    send: async () => { sends++; return { ok: true, status: 201 }; }
+  });
+  await engine.tick();
+  assert.ok(record.pendingDelivery);
+  assert.equal(sends, 0);
+  unavailable = false;
+  const round = engine.tick();
+  await writing.promise;
+  let stopped = false;
+  const stopping = engine.stop().then(() => { stopped = true; });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(stopped, false);
+  release.resolve();
+  await Promise.all([stopping, round]);
+  assert.equal(stopped, true);
+  assert.equal(checks, 1);
+  assert.equal(sends, 1);
+  assert.equal(record.status, "fired");
+});
