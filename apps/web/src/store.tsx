@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { demoCities, type City, type ReminderKind } from "../../../packages/protocol/src/index.ts";
 import { api, setDemoEnabled, type ServerReminderPayload } from "./api.ts";
 import {
@@ -7,7 +7,8 @@ import {
   PushFallbackError,
   type ReminderStatus
 } from "./push.ts";
-import { dismissAlert, notifyLocal, pollLocalReminders, splitLocalReminders, type LocalMode } from "./lib/localReminders.ts";
+import { createLocalReminderStore } from "./lib/localReminderStore.ts";
+import { dismissAlert, firstAlert, notifyLocal, pollLocalReminders, startAlertTimer, type LocalMode } from "./lib/localReminders.ts";
 
 export interface GeoPoint {
   lat: number;
@@ -49,6 +50,7 @@ export interface WebReminder {
   lastAttemptAt?: number;
   lastError?: string;
   firedAt?: number;
+  pendingAlert?: ReminderAlert;
 }
 
 export interface CreateReminderInput {
@@ -88,8 +90,6 @@ const LS = {
   demo: "chelaile.demo",
   lastPage: "chelaile.lastPage",
   lastSearch: "chelaile.lastSearch",
-  localReminders: "chelaile.localReminders",
-  demoReminders: "chelaile.demoReminders",
   keepAwake: "chelaile.keepAwake"
 };
 
@@ -239,15 +239,6 @@ function initialPage(): Page {
   return fromHash;
 }
 
-function readLocalList(key: string): WebReminder[] {
-  const list = readJson<WebReminder[]>(key, []);
-  return Array.isArray(list) ? list.filter((r) => typeof r?.lineId === "string") : [];
-}
-
-function loadLocalReminders() {
-  return splitLocalReminders(readLocalList(LS.localReminders), readLocalList(LS.demoReminders));
-}
-
 function mapServerReminder(r: ServerReminderPayload): WebReminder {
   return {
     id: r.id,
@@ -342,25 +333,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [refreshTick, setRefreshTick] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
   const mode: LocalMode = demoMode ? "demo" : "real";
-  const [localLists, setLocalLists] = useState(loadLocalReminders);
-  const localRef = useRef(localLists);
+  const [localStore] = useState(createLocalReminderStore);
+  const localLists = useSyncExternalStore(localStore.subscribe, localStore.snapshot);
   const [serverReminders, setServerReminders] = useState<WebReminder[]>([]);
-  const [queues, setQueues] = useState<Record<LocalMode, ReminderAlert[]>>({ real: [], demo: [] });
-  const reminderAlert = queues[mode][0] ?? null;
+  const reminderAlert = firstAlert(localLists[mode]);
   const [keepAwake, setKeepAwakeState] = useState<boolean>(() => readJson<boolean>(LS.keepAwake, false));
   const demoModeRef = useRef(demoMode);
-
-  useEffect(() => {
-    const existing = readLocalList(LS.localReminders);
-    if (!existing.some((r) => r.lineId.startsWith("demo-"))) return;
-    // 先写演示列表，写入失败时保留旧数据供下次启动重试。
-    try {
-      localStorage.setItem(LS.demoReminders, JSON.stringify(localRef.current.demo));
-      localStorage.setItem(LS.localReminders, JSON.stringify(localRef.current.real));
-    } catch {
-      // 存储不可用时仍在内存中隔离两种模式。
-    }
-  }, []);
 
   // hash 路由：浏览器前进/后退也能工作；恢复上次页面时把 hash 同步回去
   useEffect(() => {
@@ -503,18 +481,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     };
   }, [demoMode, refreshReminders]);
 
-  // 先同步更新 ref，确保同一事件循环内返回的异步查询也能看到取消或升级。
-  const changeLocal = useCallback((edit: (list: WebReminder[]) => WebReminder[]) => {
-    const prev = localRef.current[mode];
-    const next = edit(prev);
-    if (next === prev) return;
-    localRef.current = { ...localRef.current, [mode]: next };
-    setLocalLists(localRef.current);
-    writeJson(mode === "demo" ? LS.demoReminders : LS.localReminders, next);
-  }, [mode]);
+  const changeLocal = useCallback(
+    (edit: (list: WebReminder[]) => WebReminder[]) => localStore.change(mode, edit),
+    [localStore, mode]
+  );
 
   const upsertLocal = useCallback((record: WebReminder) => {
-    changeLocal((prev) => {
+    return changeLocal((prev) => {
       const index = prev.findIndex((r) => r.status === "active" && sameRule(r, record));
       if (index < 0) return [...prev, record].slice(-50);
       const next = prev.slice();
@@ -549,7 +522,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       };
 
       if (demoMode) {
-        upsertLocal(makeLocal());
+        await upsertLocal(makeLocal());
         return {
           mode: "local",
           message: "演示模式：已创建本地提醒（应用在前台时每 15 秒检查一次）"
@@ -565,7 +538,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         } catch (err) {
           if (err instanceof PushFallbackError) {
             const reason = err.message || "推送不可用";
-            upsertLocal(makeLocal(reason));
+            await upsertLocal(makeLocal(reason));
             return {
               mode: "local",
               message: `系统推送未开启（${reason}），已改用本地提醒：应用在前台时每 15 秒检查一次`
@@ -591,7 +564,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         const mapped = mapServerReminder(result.reminder);
         setServerReminders((prev) => [mapped, ...prev.filter((r) => r.id !== mapped.id)]);
         // 若之前因推送不可用创建过同规则本地提醒，升级后移除避免重复
-        changeLocal((prev) => prev.filter((r) => !(r.status === "active" && sameRule(r, mapped))));
+        await changeLocal((prev) => prev.filter((r) => !(r.status === "active" && sameRule(r, mapped))));
         return {
           mode: "push",
           message: "已开启后台提醒：服务端每 15 秒检查一次，应用退到后台也会推送"
@@ -599,7 +572,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       }
 
       const reason = env.reason ?? "当前环境不支持 Web Push";
-      upsertLocal(makeLocal(reason));
+      await upsertLocal(makeLocal(reason));
       return {
         mode: "local",
         message: `已开启本地提醒：${reason}。应用在前台时每 15 秒检查一次`
@@ -611,7 +584,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const cancelReminder = useCallback(
     async (id: string): Promise<boolean> => {
       if (id.startsWith("local-")) {
-        changeLocal((prev) => prev.filter((r) => r.id !== id));
+        await changeLocal((prev) => prev.filter((r) => r.id !== id));
         return true;
       }
       try {
@@ -673,8 +646,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       checking = true;
       try {
         await pollLocalReminders({
-          current: () => disposed || demoModeRef.current !== demoMode ? [] : localRef.current[mode],
-          update: (id, patch) => changeLocal((list) => list.map((r) => r.id === id ? { ...r, ...patch } : r)),
+          current: () => disposed || demoModeRef.current !== demoMode ? [] : localStore.current(mode),
+          change: changeLocal,
           query: async (r) => {
             const detail = await api.lineDetail({
               lineId: r.lineId,
@@ -689,8 +662,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             }, demoMode);
             return detail.buses ?? [];
           },
-          notify: demoMode ? undefined : notifyLocal,
-          enqueue: (alert) => setQueues((prev) => ({ ...prev, [mode]: [...prev[mode], alert] }))
+          notify: demoMode ? undefined : notifyLocal
         });
       } finally {
         checking = false;
@@ -707,16 +679,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [mode, demoMode, changeLocal, geo.lat, geo.lng]);
+  }, [mode, demoMode, localStore, changeLocal, geo.lat, geo.lng]);
 
   const dismissReminderAlert = useCallback(() => {
-    setQueues((prev) => ({ ...prev, [mode]: dismissAlert(prev[mode], reminderAlert) }));
-  }, [mode, reminderAlert]);
+    if (reminderAlert) void changeLocal((list) => dismissAlert(list, reminderAlert));
+  }, [changeLocal, reminderAlert]);
 
   useEffect(() => {
-    if (!reminderAlert) return;
-    const timer = window.setTimeout(dismissReminderAlert, 15_000);
-    return () => window.clearTimeout(timer);
+    if (reminderAlert) return startAlertTimer(dismissReminderAlert);
   }, [reminderAlert, dismissReminderAlert]);
 
   const reminders = useMemo(() => {

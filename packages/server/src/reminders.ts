@@ -41,6 +41,7 @@ export interface ReminderRecord {
   lastAttemptAt?: number;
   lastError?: string;
   firedAt?: number;
+  pendingDelivery?: { triggeredAt: number; message: PushMessage };
 }
 
 export interface ReminderInput {
@@ -235,6 +236,7 @@ export class ReminderStore {
       existing.expiresAt = now + (input.ttlMinutes ?? DEFAULT_TTL_MINUTES) * 60_000;
       existing.lastCheckedAt = undefined;
       existing.lastAttemptAt = undefined;
+      existing.pendingDelivery = undefined;
       existing.lastError = undefined;
       return existing;
     }
@@ -324,7 +326,8 @@ export class ReminderStore {
     for (const r of this.reminders) {
       if (r.status === "active" && r.expiresAt <= now) {
         r.status = "expired";
-        if (r.lastError === undefined) r.lastError = "提醒已过期";
+        if (r.pendingDelivery || r.lastError === undefined) r.lastError = "提醒已过期";
+        r.pendingDelivery = undefined;
         changed = true;
       }
       if (r.expiresAt > now - 24 * 3600 * 1000) {
@@ -342,7 +345,7 @@ export class ReminderStore {
 export interface ReminderEngineDeps {
   store: ReminderStore;
   check: (record: ReminderRecord, roundStart: number) => Promise<BusInfo[]>;
-  send: (subscription: PushSubscriptionRecord, message: PushMessage) => Promise<PushSendResult>;
+  send: (subscription: PushSubscriptionRecord, message: PushMessage, ttlSeconds: number) => Promise<PushSendResult>;
   now?: () => number;
   /** 已触发但发送失败时的重试间隔 */
   retryMs?: number;
@@ -371,6 +374,8 @@ function evalTitle(record: ReminderRecord): string {
 const CHECK_STATE_SAVE_INTERVAL_MS = 60_000;
 
 const POLL_CONCURRENCY = 8;
+const PUSH_CONCURRENCY = 8;
+const DELIVERY_WINDOW_MS = 120_000;
 
 export function reminderDetailParams(record: ReminderRecord) {
   return {
@@ -385,9 +390,12 @@ export function reminderDetailParams(record: ReminderRecord) {
 
 export class ReminderEngine {
   private readonly deps: ReminderEngineDeps;
-  private readonly persistedCheckAt = new Map<string, number>();
+  private persistedCheckAt = new Map<string, number>();
   private timer: NodeJS.Timeout | undefined;
   private ticking = false;
+  private readonly scheduled = new Set<ReminderRecord>();
+  private readonly waiting: Array<() => void> = [];
+  private sending = 0;
 
   constructor(deps: ReminderEngineDeps) {
     this.deps = deps;
@@ -412,7 +420,7 @@ export class ReminderEngine {
     this.ticking = true;
     const now = (this.deps.now ?? Date.now)();
     let dirty = this.deps.store.prune(now);
-    let saved = false;
+    const deliveries: Promise<void>[] = [];
     try {
       const active = this.deps.store.reminders.filter((r) => r.status === "active");
       // 保留本轮已完成的查询，跨批次的相同请求也只访问一次上游。
@@ -431,38 +439,46 @@ export class ReminderEngine {
         while (cursor < active.length) {
           const record = active[cursor++];
           try {
-            if (await this.processOne(record, check)) dirty = true;
+            if (this.scheduled.has(record)) continue;
+            if (!record.pendingDelivery && (await this.checkOne(record, check))) dirty = true;
+            if (record.pendingDelivery) {
+              const due = record.lastAttemptAt === undefined ||
+                now - record.lastAttemptAt >= (this.deps.retryMs ?? 60_000);
+              if (due || now >= record.pendingDelivery.triggeredAt + DELIVERY_WINDOW_MS) {
+                deliveries.push(this.scheduleDelivery(record));
+              }
+            }
           } catch (err) {
             this.log(`提醒处理异常：${record.id} ${safeLogText(String(err))}`);
           }
         }
       };
       await Promise.all(Array.from({ length: Math.min(POLL_CONCURRENCY, active.length) }, worker));
+      if (dirty) await this.save();
     } finally {
-      if (dirty) {
-        try {
-          await this.deps.store.save();
-          saved = true;
-        } catch (err) {
-          this.log(`保存提醒失败：${String(err)}`);
-        }
-      }
-      if (saved) {
-        for (const record of this.deps.store.reminders) {
-          if (record.lastCheckedAt !== undefined) {
-            this.persistedCheckAt.set(record.id, record.lastCheckedAt);
-          }
-        }
-        const alive = new Set(this.deps.store.reminders.map((r) => r.id));
-        for (const id of this.persistedCheckAt.keys()) {
-          if (!alive.has(id)) this.persistedCheckAt.delete(id);
-        }
-      }
+      // 查询完成即可开始下一轮。投递跨轮共享限额，同一记录只允许排队一次。
       this.ticking = false;
+    }
+    if (deliveries.length) {
+      await Promise.all(deliveries);
+      await this.save();
     }
   }
 
-  private async processOne(record: ReminderRecord, check: (record: ReminderRecord) => Promise<BusInfo[]>): Promise<boolean> {
+  private async save(): Promise<void> {
+    const checked = new Map<string, number>();
+    for (const r of this.deps.store.reminders) {
+      if (r.lastCheckedAt !== undefined) checked.set(r.id, r.lastCheckedAt);
+    }
+    try {
+      await this.deps.store.save();
+      this.persistedCheckAt = checked;
+    } catch (err) {
+      this.log(`保存提醒失败：${String(err)}`);
+    }
+  }
+
+  private async checkOne(record: ReminderRecord, check: (record: ReminderRecord) => Promise<BusInfo[]>): Promise<boolean> {
     const nowFn = this.deps.now ?? Date.now;
     const now = nowFn();
     const current = this.deps.store.reminders.find((r) => r.id === record.id);
@@ -477,10 +493,6 @@ export class ReminderEngine {
     current.lastCheckedAt = now;
     // 首次检查立即落盘，之后最多每 60 秒持久化一次检查时间；界面读取的是内存值。
     if (now - lastPersisted >= CHECK_STATE_SAVE_INTERVAL_MS) dirty = true;
-    const retryMs = this.deps.retryMs ?? 60_000;
-    if (current.lastAttemptAt !== undefined && now - current.lastAttemptAt < retryMs) {
-      return dirty;
-    }
     let buses: BusInfo[];
     try {
       buses = await check(current);
@@ -513,30 +525,64 @@ export class ReminderEngine {
       return dirty;
     }
 
-    current.lastAttemptAt = nowFn();
     const message: PushMessage = {
       title: evaluation.title ?? evalTitle(current),
       body: evaluation.body ?? "",
       url: reminderPageUrl(current),
       tag: `chelaile-reminder-${current.id}`
     };
+    // 锁定本次到站事件。车辆过站后仍投递相同内容，重启后也无需重新判定。
+    current.pendingDelivery = { triggeredAt: nowFn(), message };
+    current.lastError = undefined;
+    return true;
+  }
+
+  private async scheduleDelivery(record: ReminderRecord): Promise<void> {
+    this.scheduled.add(record);
+    if (this.sending >= PUSH_CONCURRENCY) {
+      await new Promise<void>((resolve) => this.waiting.push(resolve));
+    } else {
+      this.sending++;
+    }
+    try {
+      await this.deliver(record);
+    } catch (err) {
+      this.log(`提醒投递异常：${record.id} ${safeLogText(String(err))}`);
+    } finally {
+      this.scheduled.delete(record);
+      const next = this.waiting.shift();
+      if (next) next();
+      else this.sending--;
+    }
+  }
+
+  private async deliver(current: ReminderRecord): Promise<void> {
+    const nowFn = this.deps.now ?? Date.now;
+    const now = nowFn();
+    const pending = current.pendingDelivery;
+    if (!pending || !this.deps.store.reminders.includes(current) || current.status !== "active") return;
+    const deadline = Math.min(current.expiresAt, pending.triggeredAt + DELIVERY_WINDOW_MS);
+    if (now >= deadline) {
+      current.status = now >= current.expiresAt ? "expired" : "error";
+      current.lastError = current.status === "expired" ? "提醒已过期" : "提醒投递失败，已超过重试时限";
+      current.pendingDelivery = undefined;
+      return;
+    }
+    current.lastAttemptAt = now;
     const { endpoint, keys: { p256dh, auth } } = current.subscription;
     let result: PushSendResult;
     try {
-      result = await this.deps.send(current.subscription, message);
+      result = await this.deps.send(current.subscription, pending.message, Math.ceil((deadline - now) / 1000));
     } catch (err) {
       result = { ok: false, status: 0, error: err instanceof Error ? err.message : String(err) };
     }
     // 发送期间记录可能被用户删除或已过期；不允许把已删除/过期记录重新写回 active/fired。
     const after = this.deps.store.reminders.find((r) => r.id === current.id);
-    if (!after || after !== current) return true;
-    if (after.status !== "active") return true;
+    if (after !== current || after.status !== "active" || after.pendingDelivery !== pending) return;
     if (after.expiresAt <= nowFn()) {
       after.status = "expired";
       after.lastError = "提醒已过期";
-      return true;
-    }
-    if (result.ok) {
+    } else if (result.ok) {
       after.status = "fired";
       after.firedAt = nowFn();
       after.lastError = undefined;
@@ -553,13 +599,19 @@ export class ReminderEngine {
       after.status = "expired";
       after.lastError = "订阅已失效";
       this.log(`推送订阅已失效，停止提醒：${after.id}`);
+    } else if (nowFn() >= deadline) {
+      after.status = "error";
+      after.lastError = "提醒投递失败，已超过重试时限";
+    } else if (result.status >= 400 && result.status < 500 && ![408, 425, 429].includes(result.status)) {
+      after.status = "error";
+      after.lastError = "提醒投递失败，推送服务拒绝请求";
     } else {
       after.lastError = "推送服务请求失败，稍后重试";
       this.log(
         `推送失败（稍后重试）：${after.id} status=${result.status} ${(result.error ?? "").replace(/[\r\n]+/g, " ").slice(0, 200)}`
       );
     }
-    return true;
+    if (after.status !== "active") after.pendingDelivery = undefined;
   }
 
   private log(message: string): void {

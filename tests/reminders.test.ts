@@ -383,7 +383,7 @@ test("ReminderEngine：触发成功→fired、只推送一次、失败重试、4
   assert.equal(retryRecord.status, "fired");
   assert.equal(retryRecord.lastError, undefined);
   assert.equal(retryRecord.firedAt, now);
-  assert.equal(checkCalls, 2);
+  assert.equal(checkCalls, 1, "重试复用原到站事件");
   assert.equal(sendCalls, 2);
 
   // 410 gone → expired

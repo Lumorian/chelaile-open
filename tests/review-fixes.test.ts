@@ -1273,3 +1273,179 @@ test("ReminderEngine：同一端点密钥已更新时忽略旧失败，新密钥
   assert.equal(keys.length, 2);
   assert.equal(keys[1], replacement.keys.p256dh);
 });
+
+test("ReminderEngine：503 后重启，过站仍重试原消息，不再查询下一班车", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "chelaile-retry-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, "reminders.json");
+  let now = Date.now();
+  const store = new ReminderStore(file);
+  const record = store.add(makeInput(), now);
+  const messages: unknown[] = [];
+  const lifetimes: number[] = [];
+  let queries = 0;
+  const engine = (store: ReminderStore) => new ReminderEngine({
+    store, now: () => now,
+    check: async () => [{ order: ++queries === 1 ? 5 : 6 }],
+    send: async (_, message, ttlSeconds) => {
+      lifetimes.push(ttlSeconds);
+      messages.push(message);
+      return messages.length === 1 ? { ok: false, status: 503 } : { ok: true, status: 201 };
+    }
+  });
+  await engine(store).tick();
+  assert.equal(record.status, "active");
+  const restored = new ReminderStore(file);
+  await restored.load();
+  const retry = engine(restored);
+  now += 15_000;
+  await retry.tick();
+  assert.equal(messages.length, 1);
+  now += 45_000;
+  await retry.tick();
+  now += 30_000;
+  await retry.tick();
+  assert.equal(messages.length, 2);
+  assert.deepEqual(messages[1], messages[0]);
+  assert.deepEqual(lifetimes, [120, 60]);
+  assert.equal(queries, 1);
+  assert.equal(restored.reminders[0].status, "fired");
+});
+
+test("ReminderEngine：取消、过期或超出重试窗口后不再发送，不消费下一班车", async () => {
+  let now = Date.now();
+  const store = new ReminderStore("unused");
+  store.save = async () => {};
+  const cancelled = store.add(makeInput({ lineId: "cancel" }), now);
+  const expired = store.add(makeInput({ lineId: "expire", ttlMinutes: 1 }), now);
+  const failed = store.add(makeInput(), now);
+  let sends = 0;
+  const engine = new ReminderEngine({
+    store, now: () => now,
+    check: async () => [{ order: 5 }],
+    send: async () => { sends++; return { ok: false, status: 503 }; }
+  });
+  await engine.tick();
+  assert.equal(sends, 3);
+  store.remove(cancelled.id, cancelled.clientId);
+  now += 60_000;
+  await engine.tick();
+  assert.equal(expired.status, "expired");
+  assert.equal(sends, 4);
+  now += 60_000;
+  await engine.tick();
+  assert.equal(failed.status, "error");
+  assert.match(failed.lastError ?? "", /投递失败/);
+  now += 60_000;
+  await engine.tick();
+  assert.equal(sends, 4);
+});
+
+test("ReminderEngine：200 条提醒，350ms 查询与 2.2s 慢推送各自限流，首查不等推送", async () => {
+  let now = 0;
+  const store = new ReminderStore("unused");
+  store.save = async () => {};
+  const input = makeInput({ ttlMinutes: 1 });
+  for (let i = 0; i < 200; i++) store.add({ ...input, lineId: String(i), clientId: String(i) }, now);
+  const starts: number[] = [];
+  const events: { at: number; finish: () => void }[] = [];
+  const wait = (ms: number) => new Promise<void>((finish) => events.push({ at: now + ms, finish }));
+  let checks = 0, sends = 0, peakChecks = 0, peakSends = 0;
+  const engine = new ReminderEngine({
+    store, now: () => now,
+    check: async () => {
+      starts.push(now);
+      peakChecks = Math.max(peakChecks, ++checks);
+      await wait(350);
+      checks--;
+      return [{ order: 5 }];
+    },
+    send: async () => {
+      peakSends = Math.max(peakSends, ++sends);
+      await wait(2200);
+      sends--;
+      return { ok: true, status: 201 };
+    }
+  });
+  const round = engine.tick();
+  while (events.length) {
+    now = Math.min(...events.map((e) => e.at));
+    for (const e of events.filter((e) => e.at === now)) {
+      events.splice(events.indexOf(e), 1);
+      e.finish();
+    }
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+  await round;
+  assert.equal(starts.length, 200);
+  assert.ok(Math.max(...starts) <= 8400);
+  assert.ok(peakChecks > 1 && peakChecks <= 8);
+  assert.ok(peakSends > 1 && peakSends <= 8);
+  assert.equal(store.reminders.filter((r) => r.status === "fired").length, 200);
+  assert.ok(now < 60_000);
+});
+
+test("ReminderEngine：推送占满时下一轮仍可查询，排队期间取消或过期不再发出", async () => {
+  let now = Date.now();
+  const store = new ReminderStore("unused");
+  store.save = async () => {};
+  const records = Array.from({ length: 10 }, (_, i) =>
+    store.add(makeInput({ lineId: String(i), ttlMinutes: i === 9 ? 1 : 10 }), now)
+  );
+  const checked: string[] = [];
+  let sends = 0;
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const engine = new ReminderEngine({
+    store, now: () => now,
+    check: async (r) => {
+      checked.push(r.lineId);
+      return r.lineId === "new" ? [] : [{ order: 5 }];
+    },
+    send: async () => {
+      sends++;
+      await held;
+      return { ok: true, status: 201 };
+    }
+  });
+  const first = engine.tick();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(sends, 8);
+  assert.equal(checked.length, 10);
+  now += 15_000;
+  store.remove(records[8].id, records[8].clientId);
+  store.add(makeInput({ lineId: "new" }), now);
+  const second = engine.tick();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(checked.slice(10), ["new"]);
+  now += 45_000;
+  release();
+  await Promise.all([first, second]);
+  assert.equal(sends, 8);
+  assert.equal(records[9].status, "expired");
+});
+
+test("ReminderEngine：推送服务拒绝请求时停止重试，重设规则后旧结果不覆盖新提醒", async () => {
+  const store = new ReminderStore("unused");
+  store.save = async () => {};
+  const input = makeInput();
+  const record = store.add(input);
+  let sends = 0;
+  const engine = new ReminderEngine({
+    store,
+    check: async () => [{ order: 5 }],
+    send: async () => {
+      if (++sends === 1) {
+        store.add(input);
+        return { ok: true, status: 201 };
+      }
+      return { ok: false, status: 403 };
+    }
+  });
+  await engine.tick();
+  assert.equal(record.status, "active");
+  await engine.tick();
+  assert.equal(record.status, "error");
+  await engine.tick();
+  assert.equal(sends, 2);
+});

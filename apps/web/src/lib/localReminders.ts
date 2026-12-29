@@ -12,35 +12,70 @@ export function splitLocalReminders(existing: WebReminder[], demo: WebReminder[]
   return { real, demo: [...legacy, ...demo].slice(-50) };
 }
 
-export function dismissAlert(queue: ReminderAlert[], alert: ReminderAlert | null): ReminderAlert[] {
+export function firstAlert(list: WebReminder[]): ReminderAlert | null {
+  const pending = list.filter((r) => r.status === "fired" && r.pendingAlert);
+  pending.sort((a, b) => (a.firedAt ?? 0) - (b.firedAt ?? 0));
+  return pending[0]?.pendingAlert ?? null;
+}
+
+export function dismissAlert(list: WebReminder[], alert: ReminderAlert): WebReminder[] {
   // 定时器与手动关闭可能同时到达，同一条横幅只能出队一次。
-  return queue[0] === alert ? queue.slice(1) : queue;
+  if (firstAlert(list) !== alert) return list;
+  return list.map((r) => r.pendingAlert === alert ? { ...r, pendingAlert: undefined } : r);
+}
+
+export function startAlertTimer(dismiss: () => void) {
+  let remaining = 15_000;
+  let started = 0;
+  let timer: number | undefined;
+  const sync = () => {
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      remaining -= performance.now() - started;
+      timer = undefined;
+    }
+    if (document.visibilityState !== "visible") return;
+    started = performance.now();
+    timer = window.setTimeout(() => {
+      if (document.visibilityState === "visible") dismiss();
+    }, Math.max(0, remaining));
+  };
+  document.addEventListener("visibilitychange", sync);
+  sync();
+  return () => {
+    window.clearTimeout(timer);
+    document.removeEventListener("visibilitychange", sync);
+  };
 }
 
 interface PollOptions {
   current: () => WebReminder[];
-  update: (id: string, patch: Partial<WebReminder>) => void;
+  change: (edit: (list: WebReminder[]) => WebReminder[]) => Promise<void>;
   query: (record: WebReminder) => Promise<BusInfo[]>;
-  enqueue: (alert: ReminderAlert) => void;
   notify?: (alert: ReminderAlert, active: () => boolean) => Promise<void>;
 }
 
-export async function pollLocalReminders({ current, update, query, enqueue, notify }: PollOptions) {
+export async function pollLocalReminders({ current, change, query, notify }: PollOptions) {
   for (const record of current()) {
-    // 本地写入会替换对象。按引用核对可同时识别删除、升级推送和同 ID 重建。
-    const active = () => {
-      if (!current().includes(record) || record.status !== "active" || record.mode !== "local") return false;
-      if (record.expiresAt > Date.now()) return true;
-      update(record.id, { status: "expired", lastError: "提醒已过期" });
-      return false;
-    };
-    if (!active()) continue;
+    if (record.status !== "active" || record.mode !== "local" || !current().includes(record)) continue;
+    // 等待写锁时也可能发生取消、过期、切换模式或同 ID 重建。
+    const update = (patch: Partial<WebReminder>) => change((list) => {
+      if (!list.includes(record) || !current().includes(record)) return list;
+      const changes = record.expiresAt > Date.now()
+        ? patch
+        : { status: "expired" as const, lastError: "提醒已过期" };
+      return list.map((r) => r === record ? { ...r, ...changes } : r);
+    });
+    if (record.expiresAt <= Date.now()) {
+      await update({});
+      continue;
+    }
     try {
       const buses = await query(record);
-      if (!active()) continue;
       const evaluation = evaluateReminder(buses, record);
+      const now = Date.now();
       if (!evaluation.fire) {
-        update(record.id, { lastCheckedAt: Date.now(), lastError: undefined });
+        await update({ lastCheckedAt: now, lastError: undefined });
         continue;
       }
       const alert = {
@@ -49,13 +84,12 @@ export async function pollLocalReminders({ current, update, query, enqueue, noti
         body: evaluation.body ?? "",
         url: reminderUrlFor(record)
       };
-      if (notify) await notify(alert, active);
-      if (!active()) continue;
-      const now = Date.now();
-      update(record.id, { status: "fired", firedAt: now, lastCheckedAt: now, lastError: undefined });
-      enqueue(alert);
+      // 同一次写入保存触发状态与待展示横幅，只有成功写入的页面发送系统通知。
+      await update({ status: "fired", firedAt: now, lastCheckedAt: now, lastError: undefined, pendingAlert: alert });
+      const active = () => current().some((r) => r.pendingAlert === alert && r.expiresAt > Date.now());
+      if (notify && active()) await notify(alert, active);
     } catch (err) {
-      if (active()) update(record.id, {
+      await update({
         lastCheckedAt: Date.now(),
         lastError: err instanceof Error ? err.message : "检查失败"
       });

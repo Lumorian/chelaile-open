@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { dismissAlert, pollLocalReminders, splitLocalReminders } from "../apps/web/src/lib/localReminders.ts";
+import { createLocalReminderStore } from "../apps/web/src/lib/localReminderStore.ts";
+import { dismissAlert, firstAlert, pollLocalReminders, splitLocalReminders, startAlertTimer } from "../apps/web/src/lib/localReminders.ts";
 import type { WebReminder, ReminderAlert } from "../apps/web/src/store.tsx";
 
 function local(lineId: string): WebReminder {
@@ -14,15 +15,14 @@ function local(lineId: string): WebReminder {
 function monitor(records: WebReminder[]) {
   const state = {
     records,
-    queue: [] as ReminderAlert[],
+    get queue() { return state.records.flatMap((r) => r.pendingAlert ?? []); },
     notifications: [] as string[],
     options: {
       current: () => state.records,
-      update: (id: string, patch: Partial<WebReminder>) => {
-        state.records = state.records.map((r) => r.id === id ? { ...r, ...patch } : r);
+      change: async (edit: (list: WebReminder[]) => WebReminder[]) => {
+        state.records = edit(state.records);
       },
       query: async () => [{ order: 8 }],
-      enqueue: (alert: ReminderAlert) => { state.queue.push(alert); },
       notify: async (alert: ReminderAlert) => { state.notifications.push(alert.id); }
     }
   };
@@ -37,9 +37,9 @@ test("前台提醒：同时到站逐条展示，手动关闭和超时重复回�
   const [a, b] = state.queue;
   assert.equal(a.title, "A 到站提醒");
   assert.equal(b.title, "B 到站提醒");
-  const next = dismissAlert(state.queue, a);
-  assert.deepEqual(dismissAlert(next, a), [b]);
-  assert.deepEqual(dismissAlert(next, b), []);
+  const next = dismissAlert(state.records, a);
+  assert.equal(firstAlert(dismissAlert(next, a)), b);
+  assert.equal(firstAlert(dismissAlert(next, b)), null);
 });
 
 for (const reason of ["取消", "过期", "升级推送", "同 ID 重建", "切换模式"]) {
@@ -101,4 +101,99 @@ test("演示提醒：迁移旧记录可重复执行，切换模式只查询各�
   });
   assert.deepEqual(calls, ["demo/demo-B", "real/real-A"]);
   assert.deepEqual(live.queue, []);
+});
+
+test("横幅只累计页面可见时间，后台到站及中途隐藏均不会提前出队", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
+  t.mock.method(performance, "now", () => Date.now());
+  const doc = Object.assign(new EventTarget(), { visibilityState: "hidden" });
+  const show = (visible: boolean) => {
+    doc.visibilityState = visible ? "visible" : "hidden";
+    doc.dispatchEvent(new Event("visibilitychange"));
+  };
+  Object.assign(globalThis, { document: doc, window: globalThis });
+  t.after(() => {
+    Reflect.deleteProperty(globalThis, "document");
+    Reflect.deleteProperty(globalThis, "window");
+  });
+  let dismissed = 0;
+  const stop = startAlertTimer(() => dismissed++);
+  t.mock.timers.tick(16_000);
+  assert.equal(dismissed, 0);
+  show(true);
+  t.mock.timers.tick(5000);
+  show(false);
+  t.mock.timers.tick(20_000);
+  show(true);
+  t.mock.timers.tick(9999);
+  assert.equal(dismissed, 0);
+  t.mock.timers.tick(1);
+  assert.equal(dismissed, 1);
+  stop();
+});
+
+function sharedTabs(t: import("node:test").TestContext, records: WebReminder[]) {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const data = new Map([["chelaile.localReminders", JSON.stringify(records)]]);
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: { getItem: (k: string) => data.get(k) ?? null, setItem: (k: string, v: string) => data.set(k, v) }
+  });
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, "localStorage", original);
+    else Reflect.deleteProperty(globalThis, "localStorage");
+  });
+  const notifications: string[] = [];
+  const open = () => {
+    const store = createLocalReminderStore();
+    const current = () => store.current("real");
+    const change = (edit: (list: WebReminder[]) => WebReminder[]) => store.change("real", edit);
+    return {
+      current, change,
+      poll: (query = async (_record: WebReminder) => [{ order: 8 }]) => pollLocalReminders({
+        current, change, query,
+        notify: async (alert) => { notifications.push(alert.id); }
+      })
+    };
+  };
+  return { open, notifications };
+}
+
+test("刷新后恢复未读横幅，已关闭的不会重现或再次发送系统通知", async (t) => {
+  const { open, notifications } = sharedTabs(t, [local("A"), local("B")]);
+  await open().poll();
+  const refreshed = open();
+  await refreshed.poll();
+  const first = firstAlert(refreshed.current());
+  assert.equal(first?.id, "local-A");
+  await refreshed.change((list) => dismissAlert(list, first!));
+  const again = open();
+  const second = firstAlert(again.current());
+  assert.equal(second?.id, "local-B");
+  await again.change((list) => dismissAlert(list, second!));
+  assert.equal(firstAlert(open().current()), null);
+  assert.deepEqual(notifications, ["local-A", "local-B"]);
+});
+
+test("跨页取消后旧查询不能恢复记录，新增的其他提醒仍保留（无需等待 storage 事件）", async (t) => {
+  const { open, notifications } = sharedTabs(t, [local("A"), local("B")]);
+  const a = open(), b = open();
+  const running = a.poll(async (r) => {
+    if (r.id === "local-A") await b.change((list) => [...list.filter((r) => r.id !== "local-A"), local("C")]);
+    return [{ order: 8 }];
+  });
+  await running;
+  assert.deepEqual(open().current().map((r) => [r.id, r.status]), [["local-B", "fired"], ["local-C", "active"]]);
+  assert.deepEqual(notifications, ["local-B"]);
+});
+
+test("两个标签页同时到站只发一次系统通知，已读状态同步", async (t) => {
+  const { open, notifications } = sharedTabs(t, [local("A")]);
+  const a = open(), b = open();
+  await Promise.all([a.poll(), b.poll()]);
+  assert.deepEqual(notifications, ["local-A"]);
+  const alert = firstAlert(b.current());
+  assert.equal(alert?.id, "local-A");
+  await b.change((list) => dismissAlert(list, alert!));
+  assert.equal(firstAlert(a.current()), null);
 });

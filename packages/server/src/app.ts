@@ -136,6 +136,8 @@ function publicReminder(r: ReminderRecord) {
   const PUBLIC_ERRORS = new Set([
     "线路实时数据检查失败",
     "推送服务请求失败，稍后重试",
+    "提醒投递失败，已超过重试时限",
+    "提醒投递失败，推送服务拒绝请求",
     "订阅已失效",
     "提醒已过期"
   ]);

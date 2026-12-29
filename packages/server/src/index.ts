@@ -70,7 +70,7 @@ const engine = new ReminderEngine({
     const result = await routes.lineDetail(app.ctx, record.cityId, reminderDetailParams(record), roundStart);
     return result.data.buses ?? [];
   },
-  send: (subscription, message) => sendPush(subscription, message, vapid),
+  send: (subscription, message, ttlSeconds) => sendPush(subscription, message, vapid, { ttlSeconds }),
   log: (message) => {
     if (LOG_ENABLED) console.log(message);
   }
