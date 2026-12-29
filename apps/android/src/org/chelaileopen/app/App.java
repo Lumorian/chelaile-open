@@ -43,7 +43,13 @@ public class App extends Application {
     public ExecutorService io;
     public HistoryStore history;
 
+    /** 附近线路显示方式：0=默认分开显示，1=只显示一个方向，2=合并同一线路上下行。 */
+    public static final int NEARBY_DEFAULT = 0;
+    public static final int NEARBY_SINGLE = 1;
+    public static final int NEARBY_MERGED = 2;
+
     private final Map<String, List<Models.Line>> lineCache = new HashMap<>();
+    private final Map<String, java.util.Set<String>> platformLineCache = new HashMap<>();
     private List<Models.City> cityCache;
 
     public static App get(Context ctx) {
@@ -145,6 +151,26 @@ public class App extends Application {
 
     public void setRefreshSeconds(int sec) {
         prefs.edit().putInt("refreshSec", sec).apply();
+    }
+
+    public int nearbyMode() {
+        int mode = prefs.getInt("nearbyMode", NEARBY_DEFAULT);
+        if (mode < NEARBY_DEFAULT || mode > NEARBY_MERGED) return NEARBY_DEFAULT;
+        return mode;
+    }
+
+    public void setNearbyMode(int mode) {
+        if (mode < NEARBY_DEFAULT || mode > NEARBY_MERGED) mode = NEARBY_DEFAULT;
+        prefs.edit().putInt("nearbyMode", mode).apply();
+    }
+
+    /** 最近一次拉到的站台线路集合缓存；站台方向不常变，避免每次刷新都请求站点详情。 */
+    public java.util.Set<String> cachedPlatformLines(String cityId, String physicalStId) {
+        return platformLineCache.get(cityId + "|" + physicalStId);
+    }
+
+    public void cachePlatformLines(String cityId, String physicalStId, java.util.Set<String> lineIds) {
+        platformLineCache.put(cityId + "|" + physicalStId, lineIds);
     }
 
     /** 统一的后台任务入口：结果回主线程。 */
