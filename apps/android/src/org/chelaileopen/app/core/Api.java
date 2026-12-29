@@ -6,12 +6,19 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.security.DigestOutputStream;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -35,6 +42,53 @@ public class Api {
             super(message);
             this.status = status;
             this.endpoint = endpoint;
+        }
+    }
+
+    // 更新请求不带公交接口的设备标识、城市或位置参数。
+    private static void fetchRelease(String url, OutputStream out, long limit) throws IOException {
+        HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+        try {
+            conn.setConnectTimeout(12000);
+            conn.setReadTimeout(20000);
+            conn.setRequestProperty("User-Agent", "chelaile-open-android");
+            int status = conn.getResponseCode();
+            if (status != 200 || !"https".equals(conn.getURL().getProtocol())) {
+                throw new IOException("GitHub HTTP " + status);
+            }
+            try (InputStream in = conn.getInputStream()) {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    limit -= n;
+                    if (limit < 0) throw new IOException("文件超出预期大小");
+                    out.write(buf, 0, n);
+                }
+            }
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    public static Models.Release checkUpdate(String installed) throws Exception {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        fetchRelease("https://api.github.com/repos/Lumorian/chelaile-open/releases/latest", out, 1024 * 1024);
+        return Models.Release.newerThan(new JSONObject(out.toString("UTF-8")), installed);
+    }
+
+    public static void downloadUpdate(Models.Release release, File target) throws Exception {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        try (DigestOutputStream out = new DigestOutputStream(new FileOutputStream(target), digest)) {
+            fetchRelease(release.url, out, release.size);
+        }
+        verifyDownload(release, target.length(), digest.digest());
+    }
+
+    static void verifyDownload(Models.Release release, long length, byte[] digest) throws IOException {
+        StringBuilder hex = new StringBuilder();
+        for (byte b : digest) hex.append(String.format("%02x", b & 0xff));
+        if (length != release.size || !release.sha256.equals(hex.toString())) {
+            throw new IOException("安装包校验失败");
         }
     }
 
