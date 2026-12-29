@@ -3,7 +3,7 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createECDH, createDecipheriv, createPublicKey, hkdfSync, randomBytes, verify } from "node:crypto";
+import { ECDH, createECDH, createDecipheriv, createPublicKey, hkdfSync, randomBytes, verify } from "node:crypto";
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -433,6 +433,13 @@ test("ReminderEngine：触发成功→fired、只推送一次、失败重试、4
   assert.equal(store.reminders.some((r) => r.id === stale.id), false);
   assert.ok(store.reminders.length < beforePruneLength);
   await rm(dir, { recursive: true, force: true });
+});
+
+test("WebPush：VAPID 生成时补齐被省略的前导零，始终输出 32 字节", (t) => {
+  const short = Buffer.alloc(31, 1);
+  t.mock.method(ECDH.prototype, "getPrivateKey", () => short);
+  const raw = fromBase64Url(generateVapidKeys().privateKey);
+  assert.deepEqual(raw, Buffer.concat([Buffer.alloc(1), short]));
 });
 
 test("WebPush：VAPID 密钥生成、JWT 头与 ES256 验签", () => {

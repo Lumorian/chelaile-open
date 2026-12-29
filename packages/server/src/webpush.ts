@@ -90,9 +90,13 @@ export function fromBase64Url(input: string): Buffer {
 export function generateVapidKeys(): { publicKey: string; privateKey: string } {
   const ecdh = createECDH("prime256v1");
   ecdh.generateKeys();
+  // OpenSSL 可能省略前导零，P-256 JWK 的 d 必须使用固定 32 字节表示。
+  const raw = ecdh.getPrivateKey();
+  const privateKey = Buffer.alloc(32);
+  raw.copy(privateKey, privateKey.length - raw.length);
   return {
     publicKey: ecdh.getPublicKey().toString(B64URL),
-    privateKey: ecdh.getPrivateKey().toString(B64URL)
+    privateKey: privateKey.toString(B64URL)
   };
 }
 
