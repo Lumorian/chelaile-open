@@ -17,7 +17,7 @@
 <p align="center">
   <img alt="license" src="https://img.shields.io/badge/license-MIT-blue.svg" />
   <img alt="android" src="https://img.shields.io/badge/Android-7.0%2B-3DDC84.svg" />
-  <img alt="version" src="https://img.shields.io/badge/version-0.3.1-3B82F6.svg" />
+  <img alt="version" src="https://img.shields.io/badge/version-0.3.2-3B82F6.svg" />
   <img alt="dependencies" src="https://img.shields.io/badge/runtime%20deps-0-brightgreen.svg" />
 </p>
 
@@ -45,13 +45,14 @@
 | 🌆 多城市动态 | H5 静态站点 + App 明文实时接口，北京/上海等非韶关城市也能显示车辆位置与到站预测 |
 | 🔍 线路搜索 | 首次下载整城线路表并缓存 24 小时，之后按线路号精确/模糊过滤，离线也能搜 |
 | 🕒 实时到站 | 解析 stnStates 与车辆位置，显示「还有 N 站」「即将到站」「已过站」「等待下一班」 |
-| 🗺️ 线路详情 | 首末班、票价、站数、运营信息、完整站序时间轴、当前车辆位置；非韶关用 App 实时接口补全 |
+| 🗺️ 线路详情 | 首末班、票价、站数、运营信息、完整站序时间轴、当前车辆位置；车辆位置与时间轴优先展示；非韶关用 App 实时接口补全 |
 | ⏱️ 发车时刻表 | 支持首站历史/预测发车时刻，分段展示，无在途车时提示「下一班 HH:MM 发车」 |
 | ⇄ 换向 | 一键切换上下行，起终点、站序与 ETA 同步刷新 |
 | ⭐ 收藏 | 本机保存关注线路，关注页集中查看，长按取消 |
 | 🔔 上下车提醒 | 点时间轴任一站点，设置上车/提前 N 站/下车提醒；前台服务轮询并发通知 |
 | 🕘 历史到站 | 本机 SQLite 记录车辆跨站时刻，按 30 分钟桶展示平均值与样本数 |
 | 🌆 城市切换 | 506 个城市（合并 goocity 与旧 citylist），支持中文/拼音搜索、热门城市在前、GPS 反查 |
+| 🔄 应用内更新 | 设置内手动检查 GitHub 正式版；校验大小、SHA-256、包名、版本与签名后调起系统安装器 |
 | ↔️ 横向时间轴 | 站点横向滚动、自动聚焦最近站；灰=已过、蓝=车辆下一站、绿=你在这、橙=下车站 |
 | 🌗 亮色 / 深色 | 设置内即时切换，状态栏与导航栏同步适配，偏好持久化 |
 | 🔠 可调字号 | 标准 100% / 大 115% / 特大 130% / 超大 150%，全局生效并持久化 |
@@ -84,26 +85,28 @@
 
 仓库内附构建好的 APK：
 
-    release/chelaile-open-0.3.1.apk
+    release/chelaile-open-0.3.2.apk
 
-- 大小：82,495 字节
-- SHA-256：3615c3a80e0381c47d2172bea241f4a71127e16e21bdf2fe876562625c8865a6
-- GitHub Releases：https://github.com/Lumorian/chelaile-open/releases/tag/v0.3.1
+- 大小：86,591 字节
+- SHA-256：1b2e11557778990951e22080ef686521813fdd94e99719cd14d1d775c6913490
+- GitHub Releases：https://github.com/Lumorian/chelaile-open/releases/tag/v0.3.2
 - 最低系统：Android 7.0（API 24）
 - 目标 SDK：34
 
 安装：
 
-    adb install -r release/chelaile-open-0.3.1.apk
+    adb install -r release/chelaile-open-0.3.2.apk
     adb shell am start -n org.chelaileopen.app/.MainActivity
 
 首次启动会请求定位权限；授权后自动定位并匹配城市。通知权限不在启动时请求，首次设置到站提醒时再请求。拒绝定位仍可手动选城市。
 
-### 应用内更新（源码构建版，v0.3.1 尚未包含）
+APK 使用仓库内的 debug keystore 签名，只适合本地测试。正式分发请用自己的发布密钥重新签名。
 
-进入「设置 → 关于 → 检查更新」，手动查询本仓库的 GitHub Releases 正式版。确认下载后，客户端会核对文件大小、SHA-256、包名、版本和签名，再打开系统安装器。Android 8 及以上首次安装时，按提示允许此来源安装应用，返回后确认更新。取消授权后可在当前页面点「继续安装」。
+### 应用内更新
 
-发布时请使用 `vX.Y.Z` 标签，上传同版本的 `chelaile-open-X.Y.Z.apk`，递增 `versionCode` 并沿用原签名。构建脚本默认在本地生成 debug keystore，使用不同密钥的自编译版无法直接覆盖安装 GitHub 发布版。
+从 v0.3.2 起，进入「设置 → 关于 → 检查更新」，手动查询本仓库的 GitHub Releases 正式版。确认下载后，客户端会核对文件大小、SHA-256、包名、版本和签名，再打开系统安装器。Android 8 及以上首次安装时，按提示允许此来源安装应用，返回后确认更新。取消授权后可在当前页面点「继续安装」。
+
+更新只接受 `vX.Y.Z` 正式版（草稿与预发布会被忽略）以及同版本的 `chelaile-open-X.Y.Z.apk` 资产。发布时请使用 `vX.Y.Z` 标签，上传同版本 APK，递增 `versionCode` 并沿用原签名。构建脚本默认在本地生成 debug keystore，使用不同密钥的自编译版无法直接覆盖安装 GitHub 发布版。
 
 ## 自己构建
 
@@ -118,7 +121,7 @@
     export ANDROID_SDK_ROOT=$HOME/android-sdk
     cd apps/android
     ./build.sh
-    # 产物：build/chelaile-open-0.3.1.apk
+    # 产物：build/chelaile-open-0.3.2.apk
 
 脚本依次执行 aapt2 compile/link、javac、d8、zipalign、apksigner。首次运行会自动生成 keystore/debug.keystore。
 
@@ -197,7 +200,7 @@
 | [docs/02-协议参考.md](docs/02-协议参考.md) | 端点、参数、响应、加密签名、错误码、curl 示例 |
 | [docs/03-架构与实现.md](docs/03-架构与实现.md) | TypeScript 协议层/BFF/Web 的架构与数据流 |
 | [docs/04-合规与免责.md](docs/04-合规与免责.md) | 法律边界、抓取频率、数据归属、侵权处理 |
-| [docs/05-路线图与已知问题.md](docs/05-路线图与已知问题.md) | Android 0.3.1 状态、已知问题与后续计划 |
+| [docs/05-路线图与已知问题.md](docs/05-路线图与已知问题.md) | Android 0.3.2 状态、已知问题与后续计划 |
 | [docs/06-Android客户端.md](docs/06-Android客户端.md) | Android 架构、构建、协议、时间轴/时刻表/提醒/坐标、验证清单 |
 
 ## 合规与免责

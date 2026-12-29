@@ -2,6 +2,28 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.3.2] - 2026-12-29
+
+线路详情体验优化 + 应用内更新：优先展示实时车辆与时间轴，设置页可检查 GitHub 正式版并安装。源码构建产物：apps/android/build/chelaile-open-0.3.2.apk；仓库发布副本：release/chelaile-open-0.3.2.apk（86,591 字节，SHA-256 1b2e11557778990951e22080ef686521813fdd94e99719cd14d1d775c6913490）。
+
+### 新增
+
+- **线路详情优先展示实时信息**（#3）：车辆位置与时间轴卡片移至线路信息、发车时刻表之前，打开即可看到当前车辆。
+- **应用内更新**（#4）：设置 → 关于 → 检查更新；仅接受 GitHub Releases 的 vX.Y.Z 正式版与同版本 APK，校验大小、SHA-256、包名、版本递增与签名后调起系统安装器；Android 8+ 首次安装需允许安装未知应用。
+
+### 文档
+
+- 更新 README、CONTRIBUTING、Android 客户端、路线图与已知问题中的版本、产物、权限与更新说明。
+
+### 验证
+
+- `npm test`：13 通过、0 失败（5 项在线测试跳过）；TypeScript 类型检查通过。
+- JVM 离线更新逻辑单测通过：版本比较、Release 资产/摘要校验、拒绝草稿/预发布/错名资产。
+- Android 0.3.2/build 7 从零构建与 apksigner 验证通过；`release/SHA256SUMS` 校验通过。
+- 未重新执行模拟器端到端测试。
+
+[0.3.2]: https://github.com/Lumorian/chelaile-open/releases/tag/v0.3.2
+
 ## [0.3.1] - 2026-12-28
 
 城市列表修复：合并 goocity 城市主列表与旧 citylist，补齐天津、广州、深圳等 6 城并保留旧接口独有 12 城。源码构建产物：apps/android/build/chelaile-open-0.3.1.apk；仓库发布副本：release/chelaile-open-0.3.1.apk（82,495 字节，SHA-256 3615c3a80e0381c47d2172bea241f4a71127e16e21bdf2fe876562625c8865a6）。

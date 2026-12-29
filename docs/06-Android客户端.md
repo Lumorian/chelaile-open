@@ -4,12 +4,12 @@
 > 目标应用为「车来了」Android 7.6.8（com.ygkj.chelaile.standard，versionCode 436），本项目与之无官方关联。
 
 - **包名**：org.chelaileopen.app
-- **版本**：0.3.1（versionCode 6）
+- **版本**：0.3.2（versionCode 7）
 - **最低系统**：Android 7.0（API 24）
 - **编译/目标**：API 34
 - **语言**：Java 11（无 Kotlin、无 AndroidX、无第三方依赖）
-- **构建产物**：apps/android/build/chelaile-open-0.3.1.apk（约 82 KB）
-- **仓库发布 APK**：release/chelaile-open-0.3.1.apk
+- **构建产物**：apps/android/build/chelaile-open-0.3.2.apk（约 85 KB）
+- **仓库发布 APK**：release/chelaile-open-0.3.2.apk
 
 ## 1. 功能
 
@@ -19,7 +19,7 @@
 | 自动定位 | 首次启动请求定位权限；30 秒内缓存、GPS/网络双 provider、12 秒超时；成功后反查城市并自动切换 |
 | 多城市动态 | H5 静态站点 + App 明文实时接口；北京/上海等非韶关城市也能显示车辆位置与到站预测 |
 | 线路搜索 | 下载整城线路表（本地缓存 24 小时）后按线路号精确/模糊过滤，离线可用 |
-| 线路详情 | 首末班、票价、站数、当前车辆、最近站、完整站序时间轴、运营信息；非韶关用 App timeTable 补全动态车辆 |
+| 线路详情 | 首末班、票价、站数、当前车辆、最近站、完整站序时间轴、运营信息；车辆位置与时间轴优先展示；非韶关用 App timeTable 补全动态车辆 |
 | 横向时间轴 | 站点横向滚动，打开自动聚焦最近站；灰=已过、蓝=车辆下一站、绿=你在这、橙=下车站 |
 | 地点搜索 / 直达推荐 | 地点与公交站拼音/中文搜索；按当前位置匹配上/下车站，显示步行距离、乘坐站数与推荐乘车卡 |
 | 亮色 / 深色 | 两套调色板即时切换，状态栏/导航栏图标同步，偏好持久化 |
@@ -31,6 +31,7 @@
 | 上下车提醒 | 前台服务每 20 秒轮询；点时间轴任一站点设置“上车/提前 N 站/下车”提醒，通知带停止按钮 |
 | 历史到站 | 本机 SQLite 记录车辆跨站时刻，按 30 分钟桶展示平均值与样本数，明确标注“本机记录” |
 | 城市切换 | 506 个城市，支持拼音/中文搜索、热门城市、GPS 反查 |
+| 应用内更新 | 设置内检查 GitHub 正式版；校验大小、SHA-256、包名、版本与签名后调起系统安装器 |
 | 原生 UI | 深色/亮色主题、底部四 Tab（附近/搜索/关注/设置）、无广告、无账号、无统计 |
 
 截图见 docs/screenshots：
@@ -70,9 +71,9 @@ build-tools;34.0.0 的 d8 8.2.2 对匿名内部类存在已知崩溃（NullPoint
     export ANDROID_SDK_ROOT=$HOME/android-sdk
     cd apps/android
     ./build.sh
-    # 输出 build/chelaile-open-0.3.1.apk
+    # 输出 build/chelaile-open-0.3.2.apk
 
-    adb install -r build/chelaile-open-0.3.1.apk
+    adb install -r build/chelaile-open-0.3.2.apk
     adb shell am start -n org.chelaileopen.app/.MainActivity
 
 构建脚本的执行链：
@@ -106,11 +107,12 @@ build-tools;34.0.0 的 d8 8.2.2 对匿名内部类存在已知崩溃（NullPoint
     │   └── values/{strings,colors,styles}.xml
     └── src/org/chelaileopen/app/
         ├── App.java                      Application 单例、prefs、线程池、线路表缓存、收藏
-        ├── MainActivity.java             四 Tab + 页面栈 + 权限结果转发
+        ├── MainActivity.java             四 Tab + 页面栈 + 权限结果转发（含安装权限）
+        ├── UpdateProvider.java           更新 APK 的校验、暂存与临时读取 ContentProvider
         ├── core/
-        │   ├── Api.java                  H5 + App 双参数网关（GET、剥壳、状态码、AES 解密、动态补全）
+        │   ├── Api.java                  H5 + App 双参数网关（GET、剥壳、状态码、AES 解密、动态补全、更新下载）
         │   ├── Crypto.java               MD5 / AES-256-ECB（Android JCE）
-        │   ├── Models.java               线上 JSON → 领域对象
+        │   ├── Models.java               线上 JSON → 领域对象（含 Release 版本/资产校验）
         │   ├── Format.java               ETA/距离/运营时间/时刻表文案
         │   └── Geo.java                  WGS-84 / GCJ-02 / BD-09 转换与 haversine
         ├── data/
@@ -228,6 +230,17 @@ ReminderService 是 dataSync 类型前台服务：
 
 附近分组跳站点详情前，必须先把分组的 BD-09 坐标转 WGS-84 再查 nearPhysicalStns，否则会查到另一片区域。
 
+### 5.6 应用内更新
+
+设置 → 关于 → 检查更新（`SettingsScreen` → `Api.checkUpdate` → `Models.Release`）：
+
+- 请求 `https://api.github.com/repos/Lumorian/chelaile-open/releases/latest`，只接受 `vX.Y.Z` 三段式正式版；跳过 draft / prerelease，版本不高于当前 versionName 时提示已是最新。
+- 资产必须是同版本的 `chelaile-open-X.Y.Z.apk`，`state=uploaded`，`browser_download_url` 与 `https://github.com/Lumorian/chelaile-open/releases/download/vX.Y.Z/chelaile-open-X.Y.Z.apk` 完全一致，且带 GitHub 提供的 `digest=sha256:<64 位十六进制>`；大小上限 64 MB。
+- 确认后下载到应用 cache 临时文件：限制最大长度为资产 size，要求最终 URL 仍为 HTTPS；边下载边计算 SHA-256，结束后比对大小与摘要。
+- `UpdateProvider.prepare` 再用 `PackageManager.getPackageArchiveInfo` 核对包名、versionName、versionCode 严格大于当前值，以及签名证书与当前安装一致；校验通过才改名为 `cache/update.apk`。
+- 安装通过 `UpdateProvider`（authority `org.chelaileopen.app.update`）向系统安装器临时授予只读 URI 权限。Android 8 及以上先经 `ACTION_MANAGE_UNKNOWN_APP_SOURCES` 请求允许安装未知应用，返回后继续；用户取消授权后设置页按钮变为「继续安装」。
+- 限制：仅手动检查，无下载进度、取消与断点续传；下载期间离开设置页不会自动继续。
+
 ## 6. 权限
 
 | 权限 | 用途 |
@@ -237,6 +250,7 @@ ReminderService 是 dataSync 类型前台服务：
 | POST_NOTIFICATIONS | 到站提醒 |
 | FOREGROUND_SERVICE / FOREGROUND_SERVICE_DATA_SYNC | 后台轮询提醒 |
 | WAKE_LOCK | 保持轮询期间唤醒 |
+| REQUEST_INSTALL_PACKAGES | 应用内更新调起系统安装器 |
 
 首次启动自动请求定位权限（精确/近似）；授权后定位、反查城市并自动切换。拒绝定位仍可手动选城市或点“定位”重试。通知权限不在启动时请求，首次设置到站提醒时再请求，避免和定位权限弹窗竞争。
 
@@ -265,6 +279,8 @@ ReminderService 是 dataSync 类型前台服务：
 | 地点搜索（拼音） | ✅ 输入 sihui 返回四惠/四惠东/四惠长途客运站；tiantan 返回天坛公园等 POI |
 | 直达推荐（四惠） | ✅ 1路区间/1路，天安门东步行 260m 上车，乘 8 站到四惠枢纽站，步行 252m 到达 |
 | 推荐下车站 | ✅ 线路页出现“推荐乘车”卡，横向时间轴四惠枢纽站橙点 + “下车站” |
+
+0.3.2 重新从零构建与 apksigner 校验通过；JVM 离线更新单测通过（版本比较、资产/摘要校验、拒绝草稿/预发布/错名资产），未重新运行模拟器端到端测试。
 
 ## 8. 已知限制
 
