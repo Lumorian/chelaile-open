@@ -82,6 +82,35 @@ test("前台提醒：等待通知权限或 SW 时再次取消，不发通知也�
   assert.deepEqual(state.queue, []);
 });
 
+test("前台提醒：投递前确认待升级提醒，服务端已提交时不发本地通知，未提交时仍兜底", async () => {
+  const pending: WebReminder = {
+    ...local("A"),
+    pendingUpgrade: { clientId: "client", upgradeId: "upgrade" }
+  };
+  const committed = monitor([pending]);
+  await pollLocalReminders({
+    ...committed.options,
+    confirm: async (record) => {
+      assert.equal(record.pendingUpgrade?.upgradeId, "upgrade");
+      // 服务端已存在相同升级 ID：核对后本地副本被移除。
+      committed.records = committed.records.filter((r) => r.id !== record.id);
+      return false;
+    }
+  });
+  assert.deepEqual(committed.notifications, []);
+  assert.deepEqual(committed.queue, []);
+  assert.deepEqual(committed.records, []);
+
+  const fallback = monitor([pending]);
+  await pollLocalReminders({
+    ...fallback.options,
+    confirm: async () => true
+  });
+  assert.deepEqual(fallback.notifications, ["local-A"]);
+  assert.equal(fallback.records[0].status, "fired");
+  assert.ok(firstAlert(fallback.records));
+});
+
 test("演示提醒：迁移旧记录可重复执行，切换模式只查询各自列表", async () => {
   const real = local("real-A");
   const demo = local("demo-B");

@@ -53,6 +53,8 @@ interface PollOptions {
   current: () => WebReminder[];
   change: (edit: (list: WebReminder[]) => WebReminder[]) => Promise<void>;
   query: (record: WebReminder, maxAgeMs: number) => Promise<BusInfo[]>;
+  /** 投递前最后确认记录仍有效；待确认的升级若已在服务端提交返回 false。 */
+  confirm?: (record: WebReminder) => Promise<boolean>;
   notify?: (alert: ReminderAlert, active: () => boolean) => Promise<void>;
 }
 
@@ -61,7 +63,7 @@ export function createLocalPollQueue() {
 }
 
 export async function pollLocalReminders(
-  { current, change, query, notify }: PollOptions,
+  { current, change, query, confirm, notify }: PollOptions,
   queue = createLocalPollQueue()
 ) {
   async function check(record: WebReminder, lookup: () => Promise<BusInfo[]>) {
@@ -91,6 +93,7 @@ export async function pollLocalReminders(
         await update({ lastCheckedAt: now, lastError: undefined });
         return;
       }
+      if (confirm && !(await confirm(record))) return;
       const alert = {
         id: record.id,
         title: evaluation.title ?? record.lineName,

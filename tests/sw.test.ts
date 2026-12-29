@@ -1144,3 +1144,100 @@ for (const failure of ["subscribe", "refresh", "subscribe + refresh"]) {
   test(`页面更换 VAPID：${failure} 首次失败，不依赖 SW 事件，重试后两条规则都投向新订阅`, (t) =>
     verifyReplacement(t, failure));
 }
+
+async function verifyLostSubscription(t: import("node:test").TestContext, knownOld: boolean, refreshFailure: boolean) {
+  const { ensurePushSubscription } = await import(
+    `../apps/web/src/push.ts?lost=${knownOld}:${refreshFailure}`
+  );
+  const { api } = await import("../apps/web/src/api.ts");
+  const { ReminderStore, ReminderEngine } = await import("../packages/server/src/reminders.ts");
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = await mkdtemp(join(tmpdir(), "chelaile-lost-sub-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new ReminderStore(join(dir, "reminders.json"));
+  const entries: Record<string, unknown> = {};
+  const messages: unknown[] = [];
+  let subscribeCalls = 0;
+  // 同一 VAPID 公钥 "AQ"；丢失后重订阅仍得到同一公钥下的新端点 B。
+  const subscription = (endpoint: string) => ({
+    endpoint,
+    options: { applicationServerKey: new Uint8Array([1]).buffer },
+    toJSON: () => ({ endpoint, keys: { p256dh: endpoint + "-key", auth: endpoint + "-auth" } })
+  });
+  let current: ReturnType<typeof subscription> | null = subscription("A");
+  const reg = Object.assign(new EventTarget(), {
+    active: { postMessage: (message: unknown) => messages.push(message) },
+    pushManager: {
+      getSubscription: async () => current,
+      subscribe: async () => {
+        assert.equal(current, null);
+        subscribeCalls++;
+        return current = subscription("B");
+      }
+    }
+  });
+  const install = (target: object, name: string, value: unknown) => {
+    const descriptor = Object.getOwnPropertyDescriptor(target, name);
+    Object.defineProperty(target, name, { configurable: true, value });
+    t.after(() => {
+      if (descriptor) Object.defineProperty(target, name, descriptor);
+      else Reflect.deleteProperty(target, name);
+    });
+  };
+  install(globalThis, "indexedDB", fakeIndexedDb(entries));
+  install(globalThis, "localStorage", { getItem: () => JSON.stringify({ clientId: "device", token: "token" }) });
+  install(globalThis, "Notification", { permission: "granted" });
+  install(globalThis, "window", { isSecureContext: true, PushManager: {}, Notification });
+  install(navigator, "serviceWorker", { register: async () => reg, ready: Promise.resolve(reg) });
+  t.mock.method(api, "pushVapidPublicKey", async () => ({ publicKey: "AQ" }));
+  let attempts = 0;
+  t.mock.method(api, "refreshSubscription", async (payload: Parameters<typeof api.refreshSubscription>[0]) => {
+    if (knownOld) assert.equal(payload.oldEndpoint, "A");
+    else assert.equal(payload.oldEndpoint, undefined);
+    assert.equal(payload.subscription.endpoint, "B");
+    if (++attempts === 1 && refreshFailure) throw new Error("offline");
+    const updated = await store.commit((draft) =>
+      draft.updateSubscription("device", payload.subscription, payload.oldEndpoint)
+    );
+    return { updated };
+  });
+  const rule = {
+    clientId: "device", cityId: "241", lineId: "1", lineName: "1路", direction: 0,
+    stationName: "A站", kind: "board" as const, advance: 0
+  };
+  store.add({ ...rule, stationOrder: 5, subscription: await ensurePushSubscription() });
+  await store.save();
+  assert.equal(attempts, 0);
+  if (!knownOld) delete entries.lastPushSubscription;
+  // 浏览器订阅在页面打开期间丢失，没有额外的 pushsubscriptionchange 事件。
+  current = null;
+  if (refreshFailure) {
+    await assert.rejects(ensurePushSubscription(), /offline/);
+    assert.ok(entries.pendingPushRefresh, "迁移失败时保留待同步任务供页面/SW 重试");
+    assert.deepEqual(messages, [{ type: "RETRY_PUSH_REFRESH" }]);
+  }
+  const next = await ensurePushSubscription();
+  assert.equal(next.endpoint, "B");
+  assert.equal(subscribeCalls, 1);
+  assert.equal(attempts, refreshFailure ? 2 : 1);
+  assert.equal(entries.pendingPushRefresh, undefined);
+  store.add({ ...rule, stationOrder: 6, subscription: next });
+  await store.save();
+  await store.load();
+  const sent: string[] = [];
+  await new ReminderEngine({
+    store, check: async (record) => [{ order: record.stationOrder }],
+    send: async (sub) => { sent.push(sub.endpoint); return { ok: true, status: 201 }; }
+  }).tick();
+  assert.deepEqual(sent, ["B", "B"]);
+  assert.deepEqual(store.reminders.map((r) => r.status), ["fired", "fired"]);
+}
+
+for (const knownOld of [true, false]) {
+  for (const refreshFailure of [false, true]) {
+    test(`页面保持打开时订阅丢失并重订阅：${knownOld ? "已知旧端点" : "未知旧端点"}${refreshFailure ? "且首次同步失败" : ""}，两条规则都投向新订阅`, (t) =>
+      verifyLostSubscription(t, knownOld, refreshFailure));
+  }
+}

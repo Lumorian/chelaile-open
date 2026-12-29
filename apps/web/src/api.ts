@@ -317,6 +317,7 @@ export interface PushSubscriptionPayload {
 export interface ServerReminderPayload {
   id: string;
   upgradeId?: string;
+  ruleVersion?: number;
   lineId: string;
   lineName: string;
   cityId: string;
@@ -337,6 +338,7 @@ export interface ServerReminderPayload {
 
 export interface CreateReminderPayload {
   expectedId?: string;
+  expectedRuleVersion?: number;
   upgradeId?: string;
   subscription: PushSubscriptionPayload;
   lineId: string;
@@ -365,19 +367,19 @@ export const api = {
     post<{ delivered: boolean }>("/api/push/test", subscription, { auth: true }),
 
   listReminders: () =>
-    get<{ reminders: ServerReminderPayload[] }>("/api/reminders", {}, { auth: true }),
+    get<{ reminders: ServerReminderPayload[]; ruleVersions?: Record<string, number> }>("/api/reminders", {}, { auth: true }),
 
   prepareUpgrade: () =>
     post<{ clientId: string; upgradeId: string }>("/api/reminder-upgrades", {}, { auth: true }),
 
   cancelUpgrade: (id: string) =>
-    del<{ clientId: string; removedId?: string }>("/api/reminder-upgrades/" + encodeURIComponent(id), {}, { auth: true }),
+    del<{ clientId: string; removedId?: string; ruleVersion?: number }>("/api/reminder-upgrades/" + encodeURIComponent(id), {}, { auth: true }),
 
   createReminder: (payload: CreateReminderPayload) =>
     post<{ reminder: ServerReminderPayload }>("/api/reminders", payload, { auth: true }),
 
   deleteReminder: (id: string) =>
-    del<{ removed: boolean }>("/api/reminders/" + encodeURIComponent(id), {}, { auth: true }),
+    del<{ removed: boolean; ruleVersion?: number }>("/api/reminders/" + encodeURIComponent(id), {}, { auth: true }),
 
   refreshSubscription: (payload: { subscription: PushSubscriptionPayload; oldEndpoint?: string }) =>
     post<{ updated: number }>("/api/push/refresh-subscription", payload, { auth: true }),

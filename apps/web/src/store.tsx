@@ -36,6 +36,8 @@ export interface WebReminder {
   id: string;
   /** 本地提醒重设时更新，轮询写入检查结果时不变。 */
   ruleVersion?: string;
+  /** 服务端规则版本，用于拒绝读取后被取消/重设覆盖的旧写请求。 */
+  serverRuleVersion?: number;
   ruleSetAt?: number;
   pendingUpgrade?: { clientId: string; upgradeId: string };
   upgradeId?: string;
@@ -248,6 +250,7 @@ function mapServerReminder(r: ServerReminderPayload): WebReminder {
   return {
     id: r.id,
     upgradeId: r.upgradeId,
+    serverRuleVersion: r.ruleVersion,
     lineId: r.lineId,
     lineName: r.lineName,
     cityId: r.cityId,
@@ -269,7 +272,8 @@ function mapServerReminder(r: ServerReminderPayload): WebReminder {
 }
 
 async function loadServerReminders() {
-  return (await api.listReminders()).reminders.map(mapServerReminder);
+  const data = await api.listReminders();
+  return { reminders: data.reminders.map(mapServerReminder), ruleVersions: data.ruleVersions ?? {} };
 }
 
 interface StoreValue {
@@ -530,8 +534,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         if (env.supported) {
           try {
             const subscription = await ensurePushSubscription();
-            const mapped = await save(async (expectedId, upgradeId) => {
-              const response = await api.createReminder({ ...input, expectedId, upgradeId, subscription, direction, ttlMinutes });
+            const mapped = await save(async (expectedId, upgradeId, expectedRuleVersion) => {
+              const response = await api.createReminder({
+                ...input, expectedId, expectedRuleVersion, upgradeId, subscription, direction, ttlMinutes
+              });
               return mapServerReminder(response.reminder);
             });
             if (!mapped) return null;
@@ -632,6 +638,19 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           }, demoMode);
           return detail.buses ?? [];
         },
+        confirm: async (record) => {
+          if (!record.pendingUpgrade) return true;
+          try {
+            // 升级结果不明确时按升级 ID 核对服务端；成功提交的记录会移除本地副本。
+            await serverList.refresh(loadServerReminders);
+          } catch {
+            return true;
+          }
+          return localStore.current(mode).some((r) =>
+            r.id === record.id && r.ruleVersion === record.ruleVersion && r.createdAt === record.createdAt &&
+            r.mode === "local" && r.status === "active"
+          );
+        },
         notify: demoMode ? undefined : notifyLocal
       }, queue);
     };
@@ -646,7 +665,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [mode, demoMode, localStore, changeLocal, geo.lat, geo.lng]);
+  }, [mode, demoMode, localStore, changeLocal, geo.lat, geo.lng, serverList]);
 
   const dismissReminderAlert = useCallback(() => {
     if (reminderAlert) void changeLocal((list) => dismissAlert(list, reminderAlert));

@@ -781,7 +781,16 @@ for (const scenario of ["201 丢失后同页取消", "201 丢失后重开页面�
     };
     const a = open(), b = open();
     const url = ctx.base + "/api/reminders";
-    const load = async () => (await (await fetch(url, { headers })).json()).data.reminders;
+    const load = async () => {
+      const data = (await (await fetch(url, { headers })).json()).data as {
+        reminders: WebReminder[];
+        ruleVersions?: Record<string, number>;
+      };
+      return {
+        reminders: data.reminders.map((r) => ({ ...r, mode: "push" as const, serverRuleVersion: r.ruleVersion })),
+        ruleVersions: data.ruleVersions
+      };
+    };
     const held = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     const pause = () => { held.resolve(); return release.promise; };
@@ -803,13 +812,26 @@ for (const scenario of ["201 丢失后同页取消", "201 丢失后重开页面�
       await assert.rejects(create, /响应丢失/); // 等待原页面写队列清空后再取消
       await ctx.store.load();
       assert.equal(ctx.store.reminders.length, 1);
+      // 升级结果不明确时已立即按升级 ID 核对，本地副本移除并出现服务端记录。
+      assert.deepEqual(open().local.current("real"), []);
+      const page = scenario.includes("同页") ? a : open();
+      if (!scenario.includes("同页")) await page.list.refresh(load);
+      const pushed = page.rows().find((r) => r.mode === "push");
+      assert.ok(pushed);
+      const deleted = await page.list.cancel(pushed, async (id) => {
+        const res = await fetch(url + "/" + id, { method: "DELETE", headers });
+        assert.equal(res.status, 200);
+        return (await res.json()).data;
+      });
+      assert.equal(deleted, true);
+      await a.list.refresh(load);
     } else {
       await held.promise;
       assert.equal(ctx.store.reminders.length, before ? 0 : 1);
+      const cancelFrom = scenario.includes("同页") ? a : b;
+      // 使用其它页面尚未收到 storage 通知时看到的旧行。
+      assert.equal(await cancelFrom.list.cancel(source, assert.fail), true);
     }
-    const cancelFrom = scenario.includes("同页") ? a : lost ? open() : b;
-    // 使用其它页面尚未收到 storage 通知时看到的旧行。
-    assert.equal(await cancelFrom.list.cancel(source, assert.fail), true);
     assert.deepEqual(open().local.current("real"), []);
     assert.deepEqual(ctx.store.reminders, []);
     release.resolve();
@@ -899,4 +921,189 @@ test("待升级 ID 有数量和时间上限，过期后不会占满容量或获�
   assert.throws(() => store.add(validateReminderInput(payload), now + 120_000), /已取消或升级状态/);
   assert.notEqual(store.prepareUpgrade("other", now + 120_000), first);
   assert.deepEqual(store.reminders, []);
+});
+
+test("HTTP 规则版本：读取后的取消会让迟到创建返回 409，重读列表后可重建", async (t) => {
+  const ctx = await startApp({});
+  t.after(ctx.close);
+  const { token } = await register(ctx.base);
+  const headers = { Authorization: "Bearer " + token };
+  const url = ctx.base + "/api/reminders";
+  const list = async () => (await (await fetch(url, { headers })).json()).data as {
+    reminders: WebReminder[];
+    ruleVersions: Record<string, number>;
+  };
+  const post = (extra: Record<string, unknown>) => fetch(url, {
+    method: "POST", headers, body: JSON.stringify(makePayload(extra))
+  });
+  assert.deepEqual((await list()).ruleVersions, {});
+  const createdRes = await post({ expectedRuleVersion: 0 });
+  assert.equal(createdRes.status, 201);
+  const created = (await createdRes.json()).data.reminder as WebReminder;
+  assert.equal(created.ruleVersion, 1);
+  const [key] = Object.keys((await list()).ruleVersions);
+  assert.ok(key);
+  assert.equal((await post({ expectedId: created.id, expectedRuleVersion: 0, stationName: "旧版本" })).status, 409);
+  const deletedRes = await fetch(url + "/" + created.id, { method: "DELETE", headers });
+  assert.equal(deletedRes.status, 200);
+  assert.equal((await deletedRes.json()).data.ruleVersion, 2);
+  // 旧页面在新建+取消之前读到的版本，迟到的 POST 既不能重建也不能覆盖取消。
+  assert.equal((await post({ expectedRuleVersion: 0 })).status, 409);
+  assert.equal((await post({ expectedRuleVersion: 1 })).status, 409);
+  await ctx.store.load();
+  assert.deepEqual(ctx.store.reminders, []);
+  let sends = 0;
+  await new ReminderEngine({
+    store: ctx.store, check: async () => [{ order: 5 }],
+    send: async () => { sends++; return { ok: true, status: 201 }; }
+  }).tick();
+  assert.equal(sends, 0);
+  assert.equal((await list()).ruleVersions[key], 2);
+  const freshRes = await post({ expectedRuleVersion: 2 });
+  assert.equal(freshRes.status, 201);
+  assert.equal((await freshRes.json()).data.reminder.ruleVersion, 3);
+});
+
+test("后台提醒列表：新建等待进行中的列表刷新，跨页取消后的迟到 POST 被拒绝且两页为空", async (t) => {
+  const ctx = await startApp({});
+  t.after(ctx.close);
+  const { token } = await register(ctx.base);
+  const headers = { Authorization: "Bearer " + token };
+  const url = ctx.base + "/api/reminders";
+  const input = {
+    lineId: "line-38", lineName: "38路", cityId: "006", direction: 1,
+    stationName: "人民广场", nextStationName: "下一站", stationOrder: 5, advance: 1, kind: "alight" as const
+  };
+  const payload = makePayload();
+  const load = async () => {
+    const data = (await (await fetch(url, { headers })).json()).data as {
+      reminders: WebReminder[]; ruleVersions?: Record<string, number>;
+    };
+    return {
+      reminders: data.reminders.map((r) => ({ ...r, mode: "push" as const, serverRuleVersion: r.ruleVersion })),
+      ruleVersions: data.ruleVersions ?? {}
+    };
+  };
+  const post = async (extra: Record<string, unknown>) => {
+    const res = await fetch(url, { method: "POST", headers, body: JSON.stringify({ ...payload, ...extra }) });
+    const json = await res.json();
+    if (!res.ok) throw new ApiClientError(json.error, res.status);
+    return { ...json.data.reminder, mode: "push" as const, serverRuleVersion: json.data.reminder.ruleVersion } as WebReminder;
+  };
+  const removePush = async (id: string) => {
+    const res = await fetch(url + "/" + id, { method: "DELETE", headers });
+    assert.equal(res.status, 200);
+    return (await res.json()).data;
+  };
+  sharedLocalStorage(t, []);
+  let rowsA: WebReminder[] = [];
+  let rowsB: WebReminder[] = [];
+  const a = createServerReminderList((next) => { rowsA = next; }, createLocalReminderStore());
+  const b = createServerReminderList((next) => { rowsB = next; }, createLocalReminderStore());
+  await a.refresh(load);
+  assert.deepEqual(rowsA, []);
+  await b.refresh(load);
+  const created = await b.create(input, load, (save) => save(async (expectedId, upgradeId, expectedRuleVersion) => {
+    assert.equal(expectedId, undefined);
+    assert.equal(upgradeId, undefined);
+    return post({ expectedId, upgradeId, expectedRuleVersion });
+  }));
+  assert.ok(created);
+  assert.deepEqual(rowsB.map((r) => r.id), [created.id]);
+
+  // A 打开面板，列表 GET 延迟；B 创建后 A 才拿到记录。
+  const gate = Promise.withResolvers<void>();
+  const opening = a.refresh(async () => {
+    await gate.promise;
+    return load();
+  });
+  const entered = Promise.withResolvers<void>();
+  const releasePost = Promise.withResolvers<void>();
+  let captured: { expectedId?: string; expectedRuleVersion?: number } | undefined;
+  const creating = a.create(input, load, (save) => save(async (expectedId, upgradeId, expectedRuleVersion) => {
+    captured = { expectedId, expectedRuleVersion };
+    entered.resolve();
+    await releasePost.promise;
+    return post({ expectedId, expectedRuleVersion, upgradeId });
+  }));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(captured, undefined, "新建必须等待正在进行的列表刷新，不能按旧空列表直接提交");
+  gate.resolve();
+  await opening;
+  await entered.promise;
+  assert.deepEqual(captured, { expectedId: created.id, expectedRuleVersion: 1 });
+
+  // B 在 A 的 POST 到达服务端前取消。
+  assert.equal(await b.cancel(created, removePush), true);
+  assert.deepEqual(rowsB, []);
+  releasePost.resolve();
+  await assert.rejects(creating, (err: unknown) => err instanceof ApiClientError && err.status === 409);
+  await a.refresh(load);
+  assert.deepEqual(rowsA, []);
+  await ctx.store.load();
+  assert.deepEqual(ctx.store.reminders, []);
+  let sends = 0;
+  await new ReminderEngine({
+    store: ctx.store, check: async () => [{ order: 5 }],
+    send: async () => { sends++; return { ok: true, status: 201 }; }
+  }).tick();
+  assert.equal(sends, 0);
+  const restored = new ReminderStore(ctx.store.filePath);
+  await restored.load();
+  assert.deepEqual(restored.reminders, []);
+});
+
+test("HTTP 本地升级：201 丢失后立即核对移除本地副本，前台不重复投递本地通知", async (t) => {
+  const ctx = await startApp({});
+  t.after(ctx.close);
+  const { token } = await register(ctx.base);
+  const headers = { Authorization: "Bearer " + token };
+  const upgrades = upgradeApi(ctx.base, token);
+  const payload = makePayload();
+  const source = {
+    ...payload, id: "local-A", ruleVersion: "v1", mode: "local", status: "active",
+    createdAt: Date.now(), expiresAt: Date.now() + 60_000
+  } as WebReminder;
+  sharedLocalStorage(t, [source]);
+  const local = createLocalReminderStore();
+  let rows: WebReminder[] = [];
+  const list = createServerReminderList((next) => { rows = next; }, local, upgrades);
+  const url = ctx.base + "/api/reminders";
+  const load = async () => {
+    const data = (await (await fetch(url, { headers })).json()).data as {
+      reminders: WebReminder[]; ruleVersions?: Record<string, number>;
+    };
+    return {
+      reminders: data.reminders.map((r) => ({ ...r, mode: "push" as const, serverRuleVersion: r.ruleVersion })),
+      ruleVersions: data.ruleVersions ?? {}
+    };
+  };
+  await list.refresh(load);
+  const create = list.create(source, load, (save) => save(async (expectedId, upgradeId) => {
+    assert.ok(upgradeId);
+    const res = await fetch(url, { method: "POST", headers, body: JSON.stringify({ ...payload, expectedId, upgradeId }) });
+    assert.equal(res.status, 201);
+    throw new TypeError("响应丢失");
+  }));
+  await assert.rejects(create, /响应丢失/);
+  assert.deepEqual(local.current("real"), []);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].mode, "push");
+  await ctx.store.load();
+  assert.equal(ctx.store.reminders.length, 1);
+
+  const notifications: string[] = [];
+  await pollLocalReminders({
+    current: () => local.current("real"),
+    change: (edit) => local.change("real", edit),
+    query: async () => [{ order: 5 }],
+    notify: async (alert) => { notifications.push(alert.id); }
+  });
+  assert.deepEqual(notifications, []);
+  let sends = 0;
+  await new ReminderEngine({
+    store: ctx.store, check: async () => [{ order: 5 }],
+    send: async () => { sends++; return { ok: true, status: 201 }; }
+  }).tick();
+  assert.equal(sends, 1);
 });

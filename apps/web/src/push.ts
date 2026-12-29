@@ -6,7 +6,7 @@
  * - 提醒规则与状态的文案
  */
 import { api, ensureClientAuth, type ClientAuth, type PushSubscriptionPayload, type ServerReminderPayload } from "./api.ts";
-import { kvSet, kvUpdate, nextPushVersion } from "./pwaDb.ts";
+import { kvGet, kvSet, kvUpdate, nextPushVersion } from "./pwaDb.ts";
 import type { ReminderKind } from "../../../packages/protocol/src/index.ts";
 
 /** 环境/权限类的推送不可用；与网络、服务端请求失败区分开，后者不应降级为本地提醒。 */
@@ -154,6 +154,7 @@ function subscriptionToPayload(subscription: PushSubscription): PushSubscription
 }
 
 const PENDING_REFRESH_KEY = "pendingPushRefresh";
+const LAST_SUBSCRIPTION_KEY = "lastPushSubscription";
 
 interface PendingRefresh {
   /** 退订前先写旧端点。新订阅尚未取得时，SW 不应发出同步请求。 */
@@ -173,7 +174,7 @@ function pendingVersion(pending: PendingRefresh) {
 
 // A→B 的同步可能已提交但丢失响应。再次换钥时，A 和 B 都要迁移到 C。
 function migrationSources(pending: PendingRefresh | undefined, endpoint?: string) {
-  if (!pending) return { oldEndpoint: endpoint };
+  if (!pending) return endpoint ? { oldEndpoint: endpoint } : {};
   const previous = previousEndpoints(pending);
   if (!previous.length) return {}; // 沿用按客户端同步全部规则的任务
   const sources = new Set(previous);
@@ -188,7 +189,7 @@ function matchesPending(pending: PendingRefresh | undefined, subscription: PushS
     saved.keys.auth === subscription.keys.auth && (saved.version ?? 0) <= (subscription.version ?? 0);
 }
 
-async function stageReplacement(oldEndpoint: string, version: number | undefined) {
+async function stageReplacement(oldEndpoint: string | undefined, version: number | undefined) {
   if (!version) throw new Error("无法保存旧订阅，请检查浏览器存储权限后重试");
   const pending = await kvUpdate<PendingRefresh>(PENDING_REFRESH_KEY, (prev) => {
     if (prev && pendingVersion(prev) > version) return prev;
@@ -252,6 +253,7 @@ export async function ensurePushSubscription(): Promise<PushSubscriptionPayload>
   // 先取版本再读取订阅，避免旧快照在异步等待后拿到比新轮换更大的版本。
   const version = await nextPushVersion().catch(() => undefined);
   let subscription = await reg.pushManager.getSubscription();
+  let lostSubscription = false;
   if (subscription) {
     const currentKey = subscription.options.applicationServerKey
       ? arrayBufferToBase64Url(subscription.options.applicationServerKey)
@@ -262,14 +264,22 @@ export async function ensurePushSubscription(): Promise<PushSubscriptionPayload>
       await subscription.unsubscribe();
       subscription = null;
     }
+  } else {
+    lostSubscription = true;
   }
   if (!subscription) {
+    if (lostSubscription && version) {
+      // 浏览器订阅在页面打开期间丢失：退订事件不会到达页面，先保存旧端点/迁移任务再重订阅。
+      const last = await kvGet<PushSubscriptionPayload>(LAST_SUBSCRIPTION_KEY).catch(() => undefined);
+      await stageReplacement(last?.endpoint, version);
+    }
     subscription = await reg.pushManager.subscribe({
       userVisibleOnly: true,
       applicationServerKey: urlBase64ToUint8Array(publicKey)
     });
   }
   const payload = { ...subscriptionToPayload(subscription), version };
+  await kvSet(LAST_SUBSCRIPTION_KEY, payload).catch(() => undefined);
   await syncReplacement(payload, reg);
   return payload;
 }

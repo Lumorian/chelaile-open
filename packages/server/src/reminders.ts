@@ -51,6 +51,7 @@ export interface ReminderRecord {
 
 export interface ReminderInput {
   expectedId?: string;
+  expectedRuleVersion?: number;
   upgradeId?: string;
   clientId: string;
   subscription: PushSubscriptionRecord;
@@ -159,6 +160,9 @@ export function validateReminderInput(value: unknown, options: { clientId?: stri
   const advance = asInt(raw.advance, "advance", advanceMin, Math.min(20, stationOrder));
   return {
     expectedId: raw.expectedId === undefined ? undefined : asString(raw.expectedId, "expectedId", 100),
+    expectedRuleVersion: raw.expectedRuleVersion === undefined
+      ? undefined
+      : asInt(raw.expectedRuleVersion, "expectedRuleVersion", 0, Number.MAX_SAFE_INTEGER),
     upgradeId: raw.upgradeId === undefined ? undefined : asString(raw.upgradeId, "upgradeId", 100),
     clientId: options.clientId !== undefined ? asString(options.clientId, "clientId", 100) : asString(raw.clientId, "clientId", 100),
     subscription,
@@ -202,6 +206,8 @@ export class ReminderStore {
   readonly maxTotalRecords: number;
   reminders: ReminderRecord[] = [];
   private subscriptions = new Map<string, ClientSubscription>();
+  /** 按客户端 + 规则记录单调递增版本；删除后保留一段时间以拒绝迟到的创建请求。 */
+  ruleVersions = new Map<string, { version: number; updatedAt: number }>();
   private upgrades = new Map<string, { clientId: string; expiresAt: number }>();
   private writeChain: Promise<void> = Promise.resolve();
   private queuedWrite?: Promise<void>;
@@ -214,11 +220,57 @@ export class ReminderStore {
     this.maxTotalRecords = Number.isFinite(configuredTotal) && configuredTotal >= 1 ? Math.floor(configuredTotal) : MAX_TOTAL_RECORDS;
   }
 
+  private static ruleKey(rule: {
+    cityId: string;
+    lineId: string;
+    direction?: number;
+    stationOrder: number;
+    kind: ReminderKind;
+    advance: number;
+  }): string {
+    return JSON.stringify([rule.cityId, rule.lineId, rule.direction ?? 0, rule.stationOrder, rule.kind, rule.advance]);
+  }
+
+  private ruleStateKey(clientId: string, rule: Parameters<typeof ReminderStore.ruleKey>[0]): string {
+    return clientId + "\u0000" + ReminderStore.ruleKey(rule);
+  }
+
+  private currentRuleVersion(clientId: string, rule: Parameters<typeof ReminderStore.ruleKey>[0]): number {
+    return this.ruleVersions.get(this.ruleStateKey(clientId, rule))?.version ?? 0;
+  }
+
+  private touchRule(
+    clientId: string,
+    rule: Parameters<typeof ReminderStore.ruleKey>[0],
+    now: number,
+    minimum = 0
+  ): number {
+    const key = this.ruleStateKey(clientId, rule);
+    const version = Math.max(this.ruleVersions.get(key)?.version ?? 0, minimum) + 1;
+    this.ruleVersions.set(key, { version, updatedAt: now });
+    return version;
+  }
+
+  ruleVersionFor(clientId: string, rule: Parameters<typeof ReminderStore.ruleKey>[0] & { ruleVersion?: number }): number {
+    return Math.max(this.currentRuleVersion(clientId, rule), rule.ruleVersion ?? 0);
+  }
+
+  /** 返回该客户端所有规则（含已删除的墓碑）当前版本，供页面在写操作中校验。 */
+  ruleVersionsForClient(clientId: string): Record<string, number> {
+    const result: Record<string, number> = {};
+    const prefix = clientId + "\u0000";
+    for (const [key, entry] of this.ruleVersions) {
+      if (key.startsWith(prefix)) result[key.slice(prefix.length)] = entry.version;
+    }
+    return result;
+  }
+
   async load(): Promise<void> {
     this.upgrades.clear();
     try {
       const text = await readFile(this.filePath, "utf8");
       const parsed = JSON.parse(text) as { reminders?: ReminderRecord[]; subscriptions?: Record<string, ClientSubscription> };
+      const rawVersions = (parsed as { ruleVersions?: Record<string, unknown> })?.ruleVersions;
       const list = Array.isArray(parsed?.reminders) ? parsed.reminders : [];
       const now = Date.now();
       this.subscriptions = new Map(Object.entries(parsed?.subscriptions ?? {})
@@ -238,10 +290,31 @@ export class ReminderStore {
           (r.status === "active" || r.status === "fired" || r.status === "expired" || r.status === "error") &&
           r.expiresAt > now - 24 * 3600 * 1000
       );
+      const versions = new Map<string, { version: number; updatedAt: number }>();
+      if (rawVersions && typeof rawVersions === "object") {
+        for (const [key, raw] of Object.entries(rawVersions)) {
+          const entry = raw as { version?: unknown; updatedAt?: unknown } | number;
+          const version = typeof entry === "number" ? entry : entry?.version;
+          const updatedAt = typeof entry === "number" ? now : entry?.updatedAt;
+          if (
+            typeof version === "number" && Number.isSafeInteger(version) && version >= 0 &&
+            typeof updatedAt === "number" && Number.isFinite(updatedAt) && updatedAt > now - SUBSCRIPTION_RETENTION_MS
+          ) {
+            versions.set(key, { version, updatedAt });
+          }
+        }
+      }
+      for (const r of this.reminders) {
+        const key = this.ruleStateKey(r.clientId, r);
+        const version = Math.max(versions.get(key)?.version ?? 0, Number.isFinite(r.ruleVersion) ? r.ruleVersion! : 0);
+        versions.set(key, { version, updatedAt: now });
+      }
+      this.ruleVersions = versions;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
       this.reminders = [];
       this.subscriptions.clear();
+      this.ruleVersions.clear();
     }
   }
 
@@ -267,6 +340,7 @@ export class ReminderStore {
       if (edit) {
         draft.reminders = originals.map((r) => ({ ...r }));
         draft.subscriptions = new Map(this.subscriptions);
+        draft.ruleVersions = new Map(this.ruleVersions);
         draft.upgrades = new Map(this.upgrades);
         try {
           if (!edit(draft)) return;
@@ -287,7 +361,10 @@ export class ReminderStore {
   private async writeSnapshot(): Promise<void> {
     const target = this.filePath;
     const snapshot = JSON.stringify({
-      version: 2, reminders: this.reminders, subscriptions: Object.fromEntries(this.subscriptions)
+      version: 2,
+      reminders: this.reminders,
+      subscriptions: Object.fromEntries(this.subscriptions),
+      ruleVersions: Object.fromEntries(this.ruleVersions)
     }, null, 2);
     await mkdir(dirname(target), { recursive: true });
     const tmp = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
@@ -329,6 +406,10 @@ export class ReminderStore {
       }
     }
     this.subscriptions = draft.subscriptions;
+    for (const [key, entry] of draft.ruleVersions) {
+      const current = this.ruleVersions.get(key);
+      if (!current || current.version <= entry.version) this.ruleVersions.set(key, entry);
+    }
   }
 
   private latestSubscription(clientId: string, next: PushSubscriptionRecord, now: number) {
@@ -368,13 +449,17 @@ export class ReminderStore {
     return id;
   }
 
-  cancelUpgrade(id: string, clientId: string) {
+  async cancelUpgrade(id: string, clientId: string): Promise<{ removedId?: string; ruleVersion?: number }> {
     // 先禁止后续提交。若已有写入在途，删除操作排在它之后，返回前必须确认已落盘。
     if (this.upgrades.get(id)?.clientId === clientId) this.upgrades.delete(id);
-    return this.commit((draft) => {
+    let result: { removedId?: string; ruleVersion?: number } = {};
+    await this.save((draft) => {
       const record = draft.reminders.find((r) => r.clientId === clientId && r.upgradeId === id);
-      return record && draft.remove(record.id, clientId) ? record.id : false;
+      if (!record || !draft.remove(record.id, clientId)) return false;
+      result = { removedId: record.id, ruleVersion: draft.ruleVersionFor(clientId, record) };
+      return true;
     });
+    return result;
   }
 
   add(input: ReminderInput, now: number = Date.now()): ReminderRecord {
@@ -397,8 +482,12 @@ export class ReminderStore {
       if (!entry || entry.clientId !== input.clientId || entry.expiresAt <= now) {
         throw new ReminderConflictError("本地提醒已取消或升级状态已改变，请确认后重新设置");
       }
-      this.upgrades.delete(input.upgradeId);
     }
+    const currentRuleVersion = this.currentRuleVersion(input.clientId, input);
+    if (input.expectedRuleVersion !== undefined && input.expectedRuleVersion !== currentRuleVersion) {
+      throw new ReminderConflictError("提醒已变更，请刷新后确认");
+    }
+    if (input.upgradeId) this.upgrades.delete(input.upgradeId);
     // 在写队列内确认重设目标。期间若被删除或换成同规则的新记录，不能再创建或覆盖。
     const invalidTarget = input.expectedId !== undefined &&
       (!existing || existing.id !== input.expectedId || existing.expiresAt <= now);
@@ -407,7 +496,12 @@ export class ReminderStore {
     }
     if (existing) {
       existing.upgradeId = input.upgradeId;
-      existing.ruleVersion = (existing.ruleVersion ?? 0) + 1;
+      existing.ruleVersion = this.touchRule(
+        input.clientId,
+        input,
+        now,
+        Math.max(existing.ruleVersion ?? 0, currentRuleVersion)
+      );
       existing.subscription = this.latestSubscription(input.clientId, input.subscription, now);
       existing.lineName = input.lineName;
       existing.cityId = input.cityId;
@@ -446,6 +540,7 @@ export class ReminderStore {
       const idx = this.reminders.indexOf(victim);
       if (idx >= 0) this.reminders.splice(idx, 1);
     }
+    const ruleVersion = this.touchRule(input.clientId, input, now, currentRuleVersion);
     const record: ReminderRecord = {
       id: randomBytes(9).toString("hex"),
       ...(input.upgradeId && { upgradeId: input.upgradeId }),
@@ -462,6 +557,7 @@ export class ReminderStore {
       kind: input.kind,
       createdAt: now,
       expiresAt: now + (input.ttlMinutes ?? DEFAULT_TTL_MINUTES) * 60_000,
+      ruleVersion,
       status: "active"
     };
     this.reminders.push(record);
@@ -472,7 +568,10 @@ export class ReminderStore {
   remove(id: string, clientId: string): boolean {
     const index = this.reminders.findIndex((r) => r.id === id && r.clientId === clientId);
     if (index < 0) return false;
-    this.reminders.splice(index, 1);
+    const [record] = this.reminders.splice(index, 1);
+    if (record) {
+      this.touchRule(record.clientId, record, Date.now(), record.ruleVersion ?? 0);
+    }
     return true;
   }
 
@@ -509,6 +608,12 @@ export class ReminderStore {
   /** 清理过期 24 小时以上的非 active 记录。返回是否有任何改动（含仅状态变化）。 */
   prune(now: number = Date.now()): boolean {
     let changed = false;
+    for (const [key, entry] of this.ruleVersions) {
+      if (entry.updatedAt <= now - SUBSCRIPTION_RETENTION_MS) {
+        this.ruleVersions.delete(key);
+        changed = true;
+      }
+    }
     const subscriptions = this.subscriptions;
     for (const [clientId, entry] of subscriptions) {
       if (entry.savedAt <= now - SUBSCRIPTION_RETENTION_MS) {

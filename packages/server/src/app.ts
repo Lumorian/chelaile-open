@@ -133,7 +133,7 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
 
 /** 去掉推送订阅密钥、clientId 等敏感字段后的提醒视图。 */
 function publicReminder(r: ReminderRecord) {
-  const { subscription: _subscription, clientId: _clientId, nextStationName, id, lineId, lineName, cityId, direction, stationName, stationOrder, advance, kind, createdAt, expiresAt, status, lastCheckedAt, lastAttemptAt, lastError, firedAt } = r;
+  const { subscription: _subscription, clientId: _clientId, nextStationName, id, lineId, lineName, cityId, direction, stationName, stationOrder, advance, kind, createdAt, expiresAt, status, lastCheckedAt, lastAttemptAt, lastError, firedAt, ruleVersion } = r;
   // 仅暴露面向用户的固定错误文案，避免把上游错误/内部细节带回前端。
   const PUBLIC_ERRORS = new Set([
     "线路实时数据检查失败",
@@ -144,7 +144,7 @@ function publicReminder(r: ReminderRecord) {
     "提醒已过期"
   ]);
   const safeError = lastError && PUBLIC_ERRORS.has(lastError) ? lastError : lastError ? "提醒状态异常" : undefined;
-  return { id, upgradeId: r.upgradeId, lineId, lineName, cityId, direction, stationName, nextStationName, stationOrder, advance, kind, createdAt, expiresAt, status, lastCheckedAt, lastAttemptAt, lastError: safeError, firedAt };
+  return { id, upgradeId: r.upgradeId, ruleVersion, lineId, lineName, cityId, direction, stationName, nextStationName, stationOrder, advance, kind, createdAt, expiresAt, status, lastCheckedAt, lastAttemptAt, lastError: safeError, firedAt };
 }
 
 function safeDecode(value: string): string {
@@ -305,8 +305,14 @@ async function handleApi(
     const token = bearerToken(req);
     const clientId = token ? verifyClientToken(token, deps.authSecret, deps.now()) : null;
     if (!clientId) return unauthorized();
-    const removed = await deps.store.cancelUpgrade(upgradePath[1], clientId);
-    return { status: 200, body: { ok: true, data: { clientId, removedId: removed || undefined } } };
+    const result = await deps.store.cancelUpgrade(upgradePath[1], clientId);
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        data: { clientId, removedId: result.removedId, ruleVersion: result.ruleVersion }
+      }
+    };
   }
 
   if (path === "/api/reminders") {
@@ -315,7 +321,10 @@ async function handleApi(
       const clientId = token ? verifyClientToken(token, deps.authSecret, deps.now()) : null;
       if (!clientId) return unauthorized();
       const reminders = deps.store.listForClient(clientId).map(publicReminder);
-      return { status: 200, body: { ok: true, data: { reminders } } };
+      return {
+        status: 200,
+        body: { ok: true, data: { reminders, ruleVersions: deps.store.ruleVersionsForClient(clientId) } }
+      };
     }
     if (method === "POST") {
       const token = bearerToken(req);
@@ -336,11 +345,24 @@ async function handleApi(
     const clientId = token ? verifyClientToken(token, deps.authSecret, deps.now()) : null;
     if (!clientId) return unauthorized();
     const id = safeDecode(reminderPath[1]);
-    const removed = await deps.store.commit((draft) => draft.remove(id, clientId));
+    let target: ReminderRecord | undefined;
+    const removed = await deps.store.commit((draft) => {
+      target = draft.reminders.find((r) => r.id === id && r.clientId === clientId);
+      return target ? draft.remove(id, clientId) : false;
+    });
     if (!removed) {
       return { status: 404, body: { ok: false, error: "提醒不存在" } };
     }
-    return { status: 200, body: { ok: true, data: { removed: true } } };
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        data: {
+          removed: true,
+          ruleVersion: target ? deps.store.ruleVersionFor(clientId, target) : undefined
+        }
+      }
+    };
   }
 
   if (!isGet) return null;

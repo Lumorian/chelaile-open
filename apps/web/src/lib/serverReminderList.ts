@@ -10,8 +10,11 @@ export function reminderWriteKey(rule: CreateReminderInput | WebReminder) {
   return "status" in rule && rule.status !== "active" ? "history:" + rule.id : ruleKey(rule);
 }
 
-type Load = () => Promise<WebReminder[]>;
-type Save = (post: (expectedId?: string, upgradeId?: string) => Promise<WebReminder>) => Promise<WebReminder | undefined>;
+type LoadResult = WebReminder[] | { reminders: WebReminder[]; ruleVersions?: Record<string, number> };
+type Load = () => Promise<LoadResult>;
+type Save = (
+  post: (expectedId?: string, upgradeId?: string, expectedRuleVersion?: number) => Promise<WebReminder>
+) => Promise<WebReminder | undefined>;
 
 interface RuleWrites {
   tail: Promise<void>;
@@ -32,7 +35,27 @@ export function createServerReminderList(
   let generation = 0;
   let records: WebReminder[] | undefined;
   let loading: Promise<void> | undefined;
+  // 规则（含已删除墓碑）的服务端版本。写操作携带它，拒绝读取后发生的取消/重设被迟到请求覆盖。
+  let ruleVersions: Record<string, number> = {};
   const writes = new Map<string, RuleWrites>();
+
+  function rememberVersion(rule: CreateReminderInput | WebReminder, version: number | undefined) {
+    if (typeof version !== "number" || !Number.isFinite(version)) return;
+    const key = ruleKey(rule);
+    ruleVersions[key] = Math.max(ruleVersions[key] ?? 0, version);
+  }
+
+  function bumpRuleVersion(rule: CreateReminderInput | WebReminder) {
+    const key = ruleKey(rule);
+    const known = "serverRuleVersion" in rule && typeof rule.serverRuleVersion === "number"
+      ? rule.serverRuleVersion
+      : ruleVersions[key] ?? 0;
+    ruleVersions[key] = Math.max(ruleVersions[key] ?? 0, known + 1);
+  }
+
+  function rememberList(list: WebReminder[]) {
+    for (const record of list) rememberVersion(record, record.serverRuleVersion);
+  }
 
   // 等待权限、订阅或首次列表时，发起升级的本地版本可能已经被其他页面取消或重设。
   async function prepare(source: WebReminder) {
@@ -73,7 +96,7 @@ export function createServerReminderList(
     });
     if (!ticket) return;
     const { upgradeId } = ticket;
-    const { clientId, removedId } = await upgrades.cancelUpgrade(upgradeId);
+    const { clientId, removedId, ruleVersion } = await upgrades.cancelUpgrade(upgradeId);
     if (clientId !== ticket.clientId) throw new Error("客户端身份已变更，无法确认原后台提醒已取消");
     await local.change("real", (list) => {
       // 撤销成功的响应可能晚于另一页的 409。此时升级标记已清除，仍要取消原本地版本。
@@ -84,11 +107,12 @@ export function createServerReminderList(
       }
       return list.filter((r) => r !== row);
     }, true);
-    return { upgradeId, removedId };
+    return { upgradeId, removedId, ruleVersion };
   }
 
   function commit(next: WebReminder[] | undefined) {
     revision++;
+    if (next) rememberList(next);
     records = next;
     publish(next ?? []);
   }
@@ -96,8 +120,17 @@ export function createServerReminderList(
   function refresh(load: Load) {
     if (!records && loading) return loading;
     const request = ++revision;
-    const pending = load().then(async (list) => {
+    const pending = load().then(async (result) => {
       if (request !== revision) return;
+      const list = Array.isArray(result) ? result : result.reminders;
+      if (!Array.isArray(result)) {
+        for (const [key, value] of Object.entries(result.ruleVersions ?? {})) {
+          if (typeof value === "number" && Number.isFinite(value)) {
+            ruleVersions[key] = Math.max(ruleVersions[key] ?? 0, value);
+          }
+        }
+      }
+      rememberList(list);
       const ids = new Set(list.flatMap((r) => r.upgradeId ? [r.upgradeId] : []));
       if (ids.size) await finish(ids);
       if (request === revision) commit(list);
@@ -133,10 +166,16 @@ export function createServerReminderList(
   }
 
   function upsert(record: WebReminder) {
+    rememberVersion(record, record.serverRuleVersion);
     commit([record, ...(records ?? []).filter((r) => r.id !== record.id)]);
   }
 
-  function remove(id: string) {
+  function remove(id: string, ruleVersion?: number) {
+    const target = records?.find((r) => r.id === id);
+    if (target) {
+      if (typeof ruleVersion === "number") rememberVersion(target, ruleVersion);
+      else bumpRuleVersion(target);
+    }
     commit((records ?? []).filter((r) => r.id !== id));
   }
 
@@ -151,6 +190,7 @@ export function createServerReminderList(
         return run(async (post) => {
           if (!current()) return;
           if (!records) await refresh(load);
+          else while (loading) await loading;
           if (!current()) return;
           if (!records) throw new Error("提醒列表尚未同步，请重试");
           const existing = records.find((r) => r.status === "active" && ruleKey(r) === ruleKey(rule));
@@ -159,7 +199,7 @@ export function createServerReminderList(
           if (source && ticket) state.upgrade = { ...source, pendingUpgrade: ticket };
           let record: WebReminder;
           try {
-            record = await post(existing?.id, ticket?.upgradeId);
+            record = await post(existing?.id, ticket?.upgradeId, ruleVersions[ruleKey(rule)] ?? 0);
           } catch (err) {
             // 网络错误可能发生在提交之后，保留 ID 供重试和取消。409 才证明本次操作不再有效。
             if (ticket && err instanceof ApiClientError && err.status === 409) {
@@ -168,6 +208,14 @@ export function createServerReminderList(
               await local.change("real", (list) => list.map((r) =>
                 r.pendingUpgrade?.upgradeId === ticket.upgradeId ? { ...r, pendingUpgrade: undefined } : r
               ), true);
+            }
+            // 升级结果不明确时立即按升级 ID 核对服务端状态，成功提交但丢响应会移除本地副本。
+            if (ticket && current()) {
+              try {
+                await refresh(load);
+              } catch {
+                // 核对失败时保留待确认状态，前台投递前还会再次核对。
+              }
             }
             throw err;
           }
@@ -184,13 +232,23 @@ export function createServerReminderList(
     cancel(record: WebReminder, removePush: (id: string) => Promise<unknown>) {
       return write(record, async (state, current) => {
         if (record.mode === "push") {
-          await removePush(record.id);
-          if (current()) remove(record.id);
+          const result = await removePush(record.id);
+          if (current()) {
+            const version = result && typeof result === "object" && "ruleVersion" in result &&
+              typeof (result as { ruleVersion?: unknown }).ruleVersion === "number"
+              ? (result as { ruleVersion: number }).ruleVersion
+              : undefined;
+            remove(record.id, version);
+          }
         } else {
           // 排队期间本地行可能已被 201 或列表确认移除。按本次升级 ID 撤销，不能误删后来的重设。
           const source = state.upgrade && sameVersion(state.upgrade, record) ? state.upgrade : record;
           const canceled = await cancelLocal(source);
           if (current() && canceled) {
+            if (canceled.removedId) {
+              if (typeof canceled.ruleVersion === "number") rememberVersion(source, canceled.ruleVersion);
+              else bumpRuleVersion(source);
+            }
             // 即使重试时服务端已经没有记录，也要丢弃删除前发出的列表请求。
             commit(records?.filter((r) => r.id !== canceled.removedId && r.upgradeId !== canceled.upgradeId));
           }
@@ -201,6 +259,7 @@ export function createServerReminderList(
     clear() {
       generation++;
       loading = undefined;
+      ruleVersions = {};
       commit(undefined);
     }
   };
