@@ -1,6 +1,7 @@
 package org.chelaileopen.app;
 
 import android.app.Activity;
+import android.content.Intent;
 import android.os.Bundle;
 import android.view.Gravity;
 import android.view.View;
@@ -158,6 +159,15 @@ public class MainActivity extends Activity {
             ((TextView) nav.getChildAt(i).getTag()).setTextColor(active ? Ui.ACCENT : Ui.MUTED);
         }
         top.onResume();
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == SettingsScreen.INSTALL_PERMISSION && !stack.isEmpty()) {
+            Screen top = stack.get(stack.size() - 1);
+            if (top instanceof SettingsScreen) ((SettingsScreen) top).onInstallPermissionResult();
+        }
     }
 
     @Override

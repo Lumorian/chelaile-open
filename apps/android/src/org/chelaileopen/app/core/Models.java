@@ -34,6 +34,61 @@ public final class Models {
         return a == null || a.isEmpty() ? (b == null ? "" : b) : a;
     }
 
+    /** 只接受项目正式发布的三段式版本和与标签对应的 APK。 */
+    public static final class Release {
+        public final String version;
+        public final String url;
+        public final long size;
+        public final String sha256;
+
+        private Release(String version, JSONObject asset) throws Exception {
+            this.version = version;
+            String file = "chelaile-open-" + version + ".apk";
+            url = "https://github.com/Lumorian/chelaile-open/releases/download/v" + version + "/" + file;
+            size = asset.getLong("size");
+            String digest = str(asset, "digest");
+            if (!url.equals(str(asset, "browser_download_url")) || !"uploaded".equals(str(asset, "state"))
+                    || size <= 0 || size > 64 * 1024 * 1024 || !digest.matches("sha256:[0-9a-f]{64}")) {
+                throw new IllegalArgumentException("发布包信息不完整或无效");
+            }
+            sha256 = digest.substring(7);
+        }
+
+        private static int[] parts(String version) {
+            if (!version.matches("[0-9]{1,9}([.][0-9]{1,9}){2}")) {
+                throw new IllegalArgumentException("无法识别版本号");
+            }
+            String[] fields = version.split("[.]");
+            return new int[]{Integer.parseInt(fields[0]), Integer.parseInt(fields[1]), Integer.parseInt(fields[2])};
+        }
+
+        private static boolean isNewer(String version, String installed) {
+            int[] latest = parts(version);
+            int[] local = parts(installed);
+            for (int i = 0; i < latest.length; i++) {
+                if (latest[i] != local[i]) return latest[i] > local[i];
+            }
+            return false;
+        }
+
+        public static Release newerThan(JSONObject data, String installed) throws Exception {
+            String tag = data.getString("tag_name");
+            if (data.getBoolean("draft") || data.getBoolean("prerelease") || !tag.startsWith("v")) {
+                throw new IllegalArgumentException("未找到正式版");
+            }
+            String version = tag.substring(1);
+            if (!isNewer(version, installed)) return null;
+            JSONArray assets = data.getJSONArray("assets");
+            for (int i = 0; i < assets.length(); i++) {
+                JSONObject asset = assets.getJSONObject(i);
+                if (("chelaile-open-" + version + ".apk").equals(str(asset, "name"))) {
+                    return new Release(version, asset);
+                }
+            }
+            throw new IllegalArgumentException("正式版尚未上传 APK");
+        }
+    }
+
     public static final class City {
         public String cityId = "";
         public String cityName = "";

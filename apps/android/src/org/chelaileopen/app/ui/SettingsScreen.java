@@ -1,6 +1,11 @@
 package org.chelaileopen.app.ui;
 
 import android.app.AlertDialog;
+import android.content.Intent;
+import android.content.pm.PackageInfo;
+import android.net.Uri;
+import android.os.Build;
+import android.provider.Settings;
 import android.text.Editable;
 import android.text.TextWatcher;
 import android.view.Gravity;
@@ -14,6 +19,8 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 
 import org.chelaileopen.app.MainActivity;
+import org.chelaileopen.app.UpdateProvider;
+import org.chelaileopen.app.core.Api;
 import org.chelaileopen.app.core.Models;
 
 import java.util.ArrayList;
@@ -22,6 +29,9 @@ import java.util.Locale;
 
 /** 设置：城市、定位、刷新间隔、历史记录、关于。 */
 public class SettingsScreen extends Screen {
+    public static final int INSTALL_PERMISSION = 501;
+    private TextView updateButton;
+    private boolean readyToInstall;
     private TextView cityValue;
     private TextView refreshValue;
     private TextView historyValue;
@@ -108,7 +118,8 @@ public class SettingsScreen extends Screen {
 
         LinearLayout about = Ui.card(host);
         about.addView(Ui.text(host, "关于", 15, Ui.TEXT, true));
-        TextView body = Ui.text(host, "车来了 Open 0.3.1\n"
+        PackageInfo installed = UpdateProvider.installed(app);
+        TextView body = Ui.text(host, "车来了 Open " + installed.versionName + "\n"
                 + "一个开源的公交到站客户端，复刻自车来了 Android 版 7.6.8 的公开 H5 接口。\n\n"
                 + "· 数据来源：web.chelaile.net.cn 的公开接口，版权归原公司所有\n"
                 + "· 本项目仅用于学习与研究，不与官方关联，请勿商用\n"
@@ -117,9 +128,17 @@ public class SettingsScreen extends Screen {
         LinearLayout.LayoutParams blp = Ui.matchWrap();
         blp.topMargin = Ui.dp(host, 6);
         about.addView(body, blp);
+        updateButton = Ui.button(host, "检查更新", Ui.SURFACE2, Ui.ACCENT, v -> {
+            if (readyToInstall) install();
+            else checkUpdate(installed.versionName);
+        });
+        LinearLayout.LayoutParams ulp = Ui.matchWrap();
+        ulp.topMargin = Ui.dp(host, 10);
+        about.addView(updateButton, ulp);
         root.addView(about);
 
-        TextView version = Ui.text(host, "version 0.3.1 · build 6", 11, Ui.FAINT, false);
+        TextView version = Ui.text(host, "version " + installed.versionName + " · build "
+                + UpdateProvider.versionCode(installed), 11, Ui.FAINT, false);
         version.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams vlp = Ui.matchWrap();
         vlp.topMargin = Ui.dp(host, 16);
@@ -137,6 +156,88 @@ public class SettingsScreen extends Screen {
         app.run(() -> app.history.totalSamples("", 0), n -> {
         }, e -> {
         });
+    }
+
+    private void updateStatus(String label, boolean enabled) {
+        updateButton.setText(label);
+        updateButton.setEnabled(enabled);
+    }
+
+    private boolean active() {
+        return updateButton.isAttachedToWindow() && !host.isFinishing() && !host.isDestroyed();
+    }
+
+    private void checkUpdate(String installed) {
+        updateStatus("正在检查更新…", false);
+        app.run(() -> Api.checkUpdate(installed), release -> {
+            updateStatus("检查更新", true);
+            if (!active()) return;
+            if (release == null) {
+                toast("当前已是最新版本");
+                return;
+            }
+            new AlertDialog.Builder(host)
+                    .setTitle("发现新版本 " + release.version)
+                    .setMessage("当前版本 " + installed + "\n从 GitHub 下载 "
+                            + ((release.size + 1023) / 1024) + " KB，校验后由系统确认安装。")
+                    .setPositiveButton("下载并安装", (dialog, which) -> download(release))
+                    .setNegativeButton("取消", null)
+                    .show();
+        }, error -> updateFailed("检查更新失败", error));
+    }
+
+    private void download(Models.Release release) {
+        updateStatus("正在下载并校验…", false);
+        app.run(() -> {
+            UpdateProvider.prepare(app, release);
+            return release.version;
+        }, version -> {
+            if (!active()) return;
+            updateStatus("继续安装 " + version, true);
+            readyToInstall = true;
+            if (host.hasWindowFocus()) install();
+        }, error -> updateFailed("下载更新失败", error));
+    }
+
+    private void updateFailed(String message, Exception error) {
+        updateStatus("检查更新", true);
+        readyToInstall = false;
+        if (active()) toast(message + "：" + error.getMessage());
+    }
+
+    private boolean needsPermission() {
+        return Build.VERSION.SDK_INT >= 26 && !app.getPackageManager().canRequestPackageInstalls();
+    }
+
+    private void install() {
+        if (needsPermission()) {
+            new AlertDialog.Builder(host)
+                    .setTitle("需要安装应用权限")
+                    .setMessage("请在系统设置中允许此来源安装应用，返回后继续安装。")
+                    .setPositiveButton("去设置", (dialog, which) -> {
+                        try {
+                            host.startActivityForResult(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                    Uri.parse("package:" + app.getPackageName())), INSTALL_PERMISSION);
+                        } catch (RuntimeException e) {
+                            updateFailed("无法打开安装权限设置", e);
+                        }
+                    })
+                    .setNegativeButton("取消", null)
+                    .show();
+            return;
+        }
+        try {
+            host.startActivity(UpdateProvider.installIntent(app));
+            updateStatus("检查更新", true);
+            readyToInstall = false;
+        } catch (Exception e) {
+            updateFailed("无法打开系统安装器", e);
+        }
+    }
+
+    public void onInstallPermissionResult() {
+        if (needsPermission()) toast("未允许安装，可稍后继续");
+        else install();
     }
 
     private void showCityDialog() {
