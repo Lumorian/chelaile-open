@@ -225,3 +225,28 @@ test("同一 ID 的规则重设后，旧查询不能触发新版本", async (t) 
   assert.equal(a.current()[0].status, "active");
   assert.deepEqual(notifications, []);
 });
+
+test("前台并发：慢线路不阻塞其他到站通知，批量查询有并发上限", async () => {
+  const state = monitor(Array.from({ length: 12 }, (_, i) => local(String(i))));
+  const held = Promise.withResolvers<void>();
+  let running = 0, peak = 0;
+  const poll = pollLocalReminders({
+    ...state.options,
+    query: async (record) => {
+      peak = Math.max(peak, ++running);
+      if (record.lineId === "0") await held.promise;
+      else await Promise.resolve();
+      running--;
+      return record.lineId === "1" ? [{ order: 8 }] : [];
+    }
+  });
+  try {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(state.notifications, ["local-1"]);
+    assert.equal(state.queue.length, 1);
+    assert.ok(peak > 1 && peak <= 4);
+  } finally {
+    held.resolve();
+    await poll;
+  }
+});

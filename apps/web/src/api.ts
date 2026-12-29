@@ -195,11 +195,23 @@ async function refreshClientAuth(failedToken: string): Promise<ClientAuth | null
   return promise;
 }
 
+// 子视图的首批请求早于父组件的 effect，API 与 React 必须从同一个快照启动。
+const DEMO_KEY = "chelaile.demo";
 let demoEnabled = false;
+try {
+  demoEnabled = JSON.parse(localStorage.getItem(DEMO_KEY) ?? "false") === true;
+} catch {
+  // 存储不可用时沿用默认模式。
+}
 
 /** 演示模式：所有请求走内置样例数据，不发网络请求。 */
 export function setDemoEnabled(on: boolean) {
   demoEnabled = on;
+  try {
+    localStorage.setItem(DEMO_KEY, JSON.stringify(on));
+  } catch {
+    // 隐私模式仍能在当前页面切换。
+  }
 }
 
 export function isDemoEnabled(): boolean {
@@ -298,6 +310,7 @@ export interface LocateResult {
 
 export interface PushSubscriptionPayload {
   endpoint: string;
+  version?: number;
   keys: { p256dh: string; auth: string };
 }
 

@@ -38,6 +38,7 @@ export interface ReminderRecord {
   createdAt: number;
   expiresAt: number;
   status: ReminderStatus;
+  ruleVersion?: number;
   lastCheckedAt?: number;
   lastAttemptAt?: number;
   lastError?: string;
@@ -126,7 +127,14 @@ export function validateSubscription(value: unknown): PushSubscriptionRecord {
   } catch {
     throw new ReminderValidationError("push 订阅密钥无效（需要 65 字节 P-256 p256dh 与 16 字节 auth）");
   }
-  return { endpoint, keys: { p256dh, auth } };
+  const subscription: PushSubscriptionRecord = { endpoint, keys: { p256dh, auth } };
+  if (raw.version !== undefined) {
+    if (typeof raw.version !== "number" || !Number.isSafeInteger(raw.version) || raw.version < 1) {
+      throw new ReminderValidationError("subscription.version 必须为正整数");
+    }
+    subscription.version = raw.version;
+  }
+  return subscription;
 }
 
 export function validateReminderInput(value: unknown, options: { clientId?: string } = {}): ReminderInput {
@@ -157,6 +165,16 @@ export function validateReminderInput(value: unknown, options: { clientId?: stri
     kind,
     ttlMinutes
   };
+}
+
+// 旧客户端的无版本快照只允许更新尚未启用版本号的记录。
+function canReplaceSubscription(current: PushSubscriptionRecord, next: PushSubscriptionRecord): boolean {
+  if (current.version === undefined) return true;
+  if (next.version === undefined) return false;
+  if (current.version !== next.version) return next.version > current.version;
+  // 同一请求可能在写盘失败或响应丢失后重试。
+  return current.endpoint === next.endpoint &&
+    current.keys.p256dh === next.keys.p256dh && current.keys.auth === next.keys.auth;
 }
 
 export class ReminderStore {
@@ -234,7 +252,10 @@ export class ReminderStore {
         r.advance === input.advance
     );
     if (existing) {
-      existing.subscription = input.subscription;
+      existing.ruleVersion = (existing.ruleVersion ?? 0) + 1;
+      if (canReplaceSubscription(existing.subscription, input.subscription)) {
+        existing.subscription = input.subscription;
+      }
       existing.lineName = input.lineName;
       existing.cityId = input.cityId;
       existing.stationName = input.stationName;
@@ -319,6 +340,7 @@ export class ReminderStore {
       if (r.clientId !== clientId) continue;
       if (r.status !== "active" || r.expiresAt <= now) continue;
       if (oldEndpoint && r.subscription.endpoint !== oldEndpoint) continue;
+      if (!canReplaceSubscription(r.subscription, subscription)) continue;
       r.subscription = subscription;
       updated += 1;
     }
@@ -398,7 +420,8 @@ export class ReminderEngine {
   private readonly deps: ReminderEngineDeps;
   private persistedCheckAt = new Map<string, number>();
   private timer: NodeJS.Timeout | undefined;
-  private ticking = false;
+  private polling = false;
+  private saveFailed = false;
   private readonly rounds = new Set<Promise<void>>();
   private readonly scheduled = new Set<ReminderRecord>();
   private readonly waiting: Array<() => void> = [];
@@ -421,22 +444,43 @@ export class ReminderEngine {
     this.timer = undefined;
     // 查询与投递可以跨轮重叠，退出时须等待所有轮次的投递结果写完。
     await Promise.all(this.rounds);
+    if (this.saveFailed) await this.save();
   }
 
   tick(): Promise<void> {
-    if (this.ticking) return Promise.resolve();
     const round = this.runRound().finally(() => this.rounds.delete(round));
     this.rounds.add(round);
     return round;
   }
 
   private async runRound(): Promise<void> {
-    this.ticking = true;
     const now = (this.deps.now ?? Date.now)();
-    let dirty = this.deps.store.prune(now);
+    const pruned = this.deps.store.prune(now);
     const deliveries: Promise<void>[] = [];
+    const active: ReminderRecord[] = [];
+    // 每次 tick 都先处理已触发事件，只有上游查询需要等待上一轮查询结束。
+    for (const record of this.deps.store.reminders) {
+      if (record.status !== "active" || this.scheduled.has(record)) continue;
+      if (!record.pendingDelivery) {
+        if (!this.polling) active.push(record);
+        continue;
+      }
+      const due = record.lastAttemptAt === undefined ||
+        now - record.lastAttemptAt >= (this.deps.retryMs ?? 60_000);
+      if (due || now >= record.pendingDelivery.triggeredAt + DELIVERY_WINDOW_MS) {
+        deliveries.push(this.scheduleDelivery(record));
+      }
+    }
+    // 即使只剩 fired / expired 等终态，也要补写上次失败的结果。
+    const recovery = pruned || this.saveFailed ? this.save() : undefined;
+    if (active.length) await this.poll(active, now, deliveries);
+    await Promise.all([recovery, ...deliveries]);
+  }
+
+  private async poll(active: ReminderRecord[], now: number, deliveries: Promise<void>[]): Promise<void> {
+    this.polling = true;
+    let dirty = false;
     try {
-      const active = this.deps.store.reminders.filter((r) => r.status === "active");
       // 保留本轮已完成的查询，跨批次的相同请求也只访问一次上游。
       const queries = new Map<string, Promise<BusInfo[]>>();
       const check = (record: ReminderRecord) => {
@@ -453,14 +497,9 @@ export class ReminderEngine {
         while (cursor < active.length) {
           const record = active[cursor++];
           try {
-            if (this.scheduled.has(record)) continue;
-            if (!record.pendingDelivery && (await this.checkOne(record, check))) dirty = true;
-            if (record.pendingDelivery) {
-              const due = record.lastAttemptAt === undefined ||
-                now - record.lastAttemptAt >= (this.deps.retryMs ?? 60_000);
-              if (due || now >= record.pendingDelivery.triggeredAt + DELIVERY_WINDOW_MS) {
-                deliveries.push(this.scheduleDelivery(record));
-              }
+            if (await this.checkOne(record, check)) dirty = true;
+            if (record.pendingDelivery && !this.scheduled.has(record)) {
+              deliveries.push(this.scheduleDelivery(record));
             }
           } catch (err) {
             this.log(`提醒处理异常：${record.id} ${safeLogText(String(err))}`);
@@ -471,9 +510,8 @@ export class ReminderEngine {
       if (dirty) await this.save();
     } finally {
       // 查询完成即可开始下一轮。投递跨轮共享限额，同一记录只允许排队一次。
-      this.ticking = false;
+      this.polling = false;
     }
-    await Promise.all(deliveries);
   }
 
   private async save(): Promise<boolean> {
@@ -483,9 +521,11 @@ export class ReminderEngine {
     }
     try {
       await this.deps.store.save();
+      this.saveFailed = false;
       this.persistedCheckAt = checked;
       return true;
     } catch (err) {
+      this.saveFailed = true;
       this.log(`保存提醒失败：${String(err)}`);
       return false;
     }
@@ -506,10 +546,15 @@ export class ReminderEngine {
     current.lastCheckedAt = now;
     // 首次检查立即落盘，之后最多每 60 秒持久化一次检查时间；界面读取的是内存值。
     if (now - lastPersisted >= CHECK_STATE_SAVE_INTERVAL_MS) dirty = true;
+    // 同规则重设会复用记录对象，成功和失败响应都只属于发起查询时的版本。
+    const version = current.ruleVersion;
+    const stillActive = () => current.ruleVersion === version && current.status === "active" &&
+      current.expiresAt > nowFn() && this.deps.store.reminders.includes(current);
     let buses: BusInfo[];
     try {
       buses = await check(current);
     } catch (err) {
+      if (!stillActive()) return false;
       const detail = err instanceof HttpError ? err.summary : err instanceof Error ? err.message : String(err);
       const message = "线路实时数据检查失败";
       if (current.lastError !== message) {
@@ -519,10 +564,7 @@ export class ReminderEngine {
       this.log(`提醒检查失败：${current.id} ${detail.replace(/[\r\n]+/g, " ").slice(0, 200)}`);
       return dirty;
     }
-    // 检查期间记录可能已被删除、过期或由其他路径改状态，重新按 id 确认。
-    if (!this.deps.store.reminders.includes(current) || current.status !== "active" || current.expiresAt <= nowFn()) {
-      return dirty;
-    }
+    if (!stillActive()) return false;
     const evaluation = evaluateReminder(buses, {
       lineName: current.lineName,
       stationName: current.stationName,

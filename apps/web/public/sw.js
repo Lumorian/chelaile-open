@@ -161,7 +161,8 @@ self.addEventListener("message", (event) => {
     if (!snapshot?.keys) return;
     event.waitUntil(
       editPendingRefresh((pending) =>
-        sameSubscription(pending?.subscription, snapshot) ? null : pending
+        sameSubscription(pending?.subscription, snapshot) &&
+        (snapshot.version ?? 0) >= (pending.subscription.version ?? 0) ? null : pending
       ).catch(() => undefined)
     );
     return;
@@ -258,6 +259,7 @@ function previousEndpoints(pending) {
 
 function samePending(a, b) {
   return sameSubscription(a?.subscription, b?.subscription) &&
+    a.subscription.version === b.subscription.version &&
     JSON.stringify(previousEndpoints(a)) === JSON.stringify(previousEndpoints(b));
 }
 
@@ -272,8 +274,17 @@ async function editPendingRefresh(edit) {
       request.onsuccess = () => {
         const next = edit(request.result);
         if (next === request.result) return;
-        if (next) store.put(next, PENDING_REFRESH_KEY);
-        else store.delete(PENDING_REFRESH_KEY);
+        if (!next) {
+          store.delete(PENDING_REFRESH_KEY);
+          return;
+        }
+        // 与页面 nextPushVersion 共用计数器。轮换与待同步快照原子保存，重试沿用原版本。
+        const counter = store.get("pushVersion");
+        counter.onsuccess = () => {
+          const version = Math.max(Date.now(), (counter.result ?? 0) + 1);
+          store.put(version, "pushVersion");
+          store.put({ ...next, subscription: { ...next.subscription, version } }, PENDING_REFRESH_KEY);
+        };
       };
       tx.oncomplete = () => resolve();
       tx.onerror = tx.onabort = () => reject(tx.error || new Error("更新待同步订阅失败"));

@@ -1593,3 +1593,106 @@ test("提醒事件写盘失败时不发送，恢复后只投递原事件，停�
   assert.equal(sends, 1);
   assert.equal(record.status, "fired");
 });
+
+test("独立重试：慢线路查询未结束时按时重发原消息，重复 tick 不重复投递", async () => {
+  let now = Date.now();
+  const store = new ReminderStore("unused");
+  store.save = async () => {};
+  const first = store.add(makeInput(), now);
+  const held = Promise.withResolvers<void>();
+  let slowChecks = 0;
+  const messages: unknown[] = [];
+  const engine = new ReminderEngine({
+    store, now: () => now,
+    check: async (r) => {
+      if (r === first) return [{ order: 5 }];
+      slowChecks++;
+      await held.promise;
+      return [];
+    },
+    send: async (_, msg) => {
+      messages.push(msg);
+      return messages.length === 1 ? { ok: false, status: 503 } : { ok: true, status: 201 };
+    }
+  });
+  await engine.tick();
+  now += 45_000;
+  store.add(makeInput({ lineId: "slow" }), now);
+  const round = engine.tick();
+  try {
+    assert.equal(messages.length, 1);
+    now += 15_000;
+    await Promise.all([engine.tick(), engine.tick()]);
+    assert.equal(slowChecks, 1);
+    assert.deepEqual(messages, [messages[0], messages[0]]);
+    assert.equal(first.status, "fired");
+  } finally {
+    held.resolve();
+    await round;
+  }
+});
+
+test("结果补写：推送成功后写盘短暂失败，无活跃提醒也会补写，重启不再发送", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "chelaile-recover-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new ReminderStore(join(dir, "reminders.json"));
+  const record = store.add(makeInput());
+  const save = store.save.bind(store);
+  let failed = false;
+  store.save = async () => {
+    if (record.status === "fired" && !failed) {
+      failed = true;
+      throw new Error("disk full");
+    }
+    await save();
+  };
+  let now = Date.now();
+  let sends = 0;
+  const deps = {
+    store, now: () => now, check: async () => [{ order: 5 }],
+    send: async () => { sends++; return { ok: true, status: 201 }; }
+  };
+  const engine = new ReminderEngine(deps);
+  await engine.tick();
+  assert.equal(failed, true);
+  assert.equal(record.status, "fired");
+  now += 60_000;
+  await engine.tick();
+  const restored = new ReminderStore(store.filePath);
+  await restored.load();
+  await new ReminderEngine({ ...deps, store: restored }).tick();
+  assert.equal(sends, 1);
+  assert.equal(restored.reminders[0].status, "fired");
+  assert.equal(restored.reminders[0].pendingDelivery, undefined);
+});
+
+for (const failure of [false, true]) {
+  test(`重设规则：同毫秒重设后旧查询的${failure ? "错误" : "到站结果"}不能写入新提醒`, async () => {
+    const now = Date.now();
+    const store = new ReminderStore("unused");
+    store.save = async () => {};
+    const input = makeInput();
+    const record = store.add(input, now);
+    let checks = 0, sends = 0;
+    const engine = new ReminderEngine({
+      store, now: () => now,
+      check: async () => {
+        if (++checks === 1) {
+          store.add({ ...input, stationName: "新站" }, now);
+          if (failure) throw new Error("stale");
+        }
+        return [{ order: 5 }];
+      },
+      send: async () => { sends++; return { ok: true, status: 201 }; }
+    });
+    await engine.tick();
+    assert.equal(sends, 0);
+    assert.equal(record.lastError, undefined);
+    assert.equal(record.lastCheckedAt, undefined);
+    assert.equal(record.status, "active");
+    await engine.tick();
+    assert.equal(checks, 2);
+    assert.equal(sends, 1);
+    assert.equal(record.status, "fired");
+  });
+}

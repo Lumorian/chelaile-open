@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { demoCities, type City, type ReminderKind } from "../../../packages/protocol/src/index.ts";
-import { api, setDemoEnabled, type ServerReminderPayload } from "./api.ts";
+import { api, isDemoEnabled, setDemoEnabled, type ServerReminderPayload } from "./api.ts";
 import {
   ensurePushSubscription,
   getPushEnvironment,
@@ -89,7 +89,6 @@ const LS = {
   geo: "chelaile.geo",
   geoMeta: "chelaile.geoMeta",
   favs: "chelaile.favs",
-  demo: "chelaile.demo",
   lastPage: "chelaile.lastPage",
   lastSearch: "chelaile.lastSearch",
   keepAwake: "chelaile.keepAwake"
@@ -329,7 +328,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [geo, setGeoState] = useState<GeoPoint>(() => readJson<GeoPoint>(LS.geo, DEFAULT_GEO));
   const [geoMeta, setGeoMetaState] = useState<GeoMeta>(() => initialGeoMeta());
   const [favorites, setFavorites] = useState<FavEntry[]>(() => readJson<FavEntry[]>(LS.favs, []));
-  const [demoMode, setDemoModeState] = useState<boolean>(() => readJson<boolean>(LS.demo, false));
+  const [demoMode, setDemoModeState] = useState(isDemoEnabled);
   const [lastSearch, setLastSearchState] = useState<string>(() => readJson<string>(LS.lastSearch, ""));
   const [locating, setLocating] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
@@ -408,13 +407,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     demoModeRef.current = on;
     setDemoModeState(on);
     setDemoEnabled(on);
-    writeJson(LS.demo, on);
   }, []);
-
-  // 首屏同步演示模式开关（localStorage 里可能已开启）
-  useEffect(() => {
-    setDemoEnabled(demoMode);
-  }, [demoMode]);
 
   const toggleFavorite = useCallback((entry: Omit<FavEntry, "addedAt">) => {
     setFavorites((prev) => {
@@ -619,7 +612,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         });
         // 页面侧补偿同步成功后通知 SW 清理待同步订阅。
         if ("serviceWorker" in navigator) {
-          const reg = await navigator.serviceWorker.ready.catch(() => undefined);
+          const reg = await navigator.serviceWorker.getRegistration();
           reg?.active?.postMessage({ type: "PUSH_REFRESH_SYNCED", subscription });
         }
         if (!cancelled && res.updated > 0) await refreshReminders();

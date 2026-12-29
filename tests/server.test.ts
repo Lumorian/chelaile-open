@@ -366,3 +366,37 @@ test("上游 HTTP 503 映射为 502，异常和访问日志均不含坐标、用
   assert.equal(logs.filter((s) => s.includes("/upstream") && s.includes("503")).length, 3);
   assert.equal(logs.filter((s) => /^GET \/api\/\S+ 502 \d+ms$/.test(s)).length, 3);
 });
+
+for (const sameEndpoint of [false, true]) {
+  test(`订阅乱序：SW ${sameEndpoint ? "同端点换密钥" : "轮换端点"}完成后，迟到的页面同步不能回滚订阅`, async (t) => {
+    const ctx = await startApp({});
+    t.after(ctx.close);
+    const { token } = await register(ctx.base);
+    const post = async (path: string, body: unknown) => fetch(ctx.base + path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
+      body: JSON.stringify(body)
+    });
+    const old = makeSubscription("a");
+    const current = { ...makeSubscription(sameEndpoint ? "a" : "b"), version: 12 };
+    const create = (subscription: unknown) => post("/api/reminders", makePayload({ subscription }));
+    const refresh = async (subscription: unknown, oldEndpoint?: string) => {
+      const res = await post("/api/push/refresh-subscription", { subscription, oldEndpoint });
+      assert.equal(res.status, 200);
+      return (await res.json()).data.updated;
+    };
+    assert.equal((await create(old)).status, 201);
+    const delayed = { ...old, version: 11 };
+    assert.equal(await refresh(current, old.endpoint), 1);
+    await ctx.store.load();
+    assert.equal(await refresh(delayed), 0);
+    assert.equal(await refresh(old), 0);
+    assert.equal((await create(delayed)).status, 201);
+    assert.deepEqual(ctx.store.reminders[0].subscription, current);
+    const latest = { ...makeSubscription("c"), version: 13 };
+    assert.equal(await refresh(latest), 1);
+    assert.deepEqual(ctx.store.reminders[0].subscription, latest);
+    const bad = await post("/api/push/refresh-subscription", { subscription: { ...old, version: -1 } });
+    assert.equal(bad.status, 400);
+  });
+}

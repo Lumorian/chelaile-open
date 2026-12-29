@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
+import { nextPushVersion } from "../apps/web/src/pwaDb.ts";
 
 function fakeIndexedDb(entries: Record<string, unknown>) {
   return {
@@ -99,7 +100,7 @@ function fakeIndexedDb(entries: Record<string, unknown>) {
   };
 }
 
-test("Service Worker：无页面时也能在 pushsubscriptionchange 自行重订阅并同步服务端", async () => {
+test("Service Worker：无页面时也能在 pushsubscriptionchange 自行重订阅并同步服务端", async (t) => {
   const source = await readFile(
     fileURLToPath(new URL("../apps/web/public/sw.js", import.meta.url)),
     "utf8"
@@ -126,16 +127,23 @@ test("Service Worker：无页面时也能在 pushsubscriptionchange 自行重订
       }
     }
   ];
+  // 固定时钟，确保同毫秒的页面和 SW 也按共享事务顺序取号。
+  t.mock.timers.enable({ apis: ["Date"], now: 2_000_000_000_000 });
+  const indexedDB = fakeIndexedDb({
+    clientAuth: { clientId: "c-1", token: "signed.token" },
+    vapidPublicKey: "BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Nksh8U"
+  });
+  Object.defineProperty(globalThis, "indexedDB", { configurable: true, value: indexedDB });
+  t.after(() => { Reflect.deleteProperty(globalThis, "indexedDB"); });
+  const pageVersion = await nextPushVersion();
   const sandbox = {
+    Date,
     console,
     Uint8Array,
     atob: globalThis.atob,
     Response,
     URL,
-    indexedDB: fakeIndexedDb({
-      clientAuth: { clientId: "c-1", token: "signed.token" },
-      vapidPublicKey: "BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Nksh8U"
-    }),
+    indexedDB,
     fetch: async (url: string, init: RequestInit) => {
       fetchCalls.push({ url, init });
       return new Response(JSON.stringify({ ok: true }), { status: 200 });
@@ -179,6 +187,8 @@ test("Service Worker：无页面时也能在 pushsubscriptionchange 自行重订
     "Bearer signed.token"
   );
   const body = JSON.parse(String(fetchCalls[0].init.body));
+  assert.equal(body.subscription.version, pageVersion + 1);
+  assert.equal(await nextPushVersion(), pageVersion + 2);
   assert.equal(body.oldEndpoint, "https://fcm.googleapis.com/old");
   assert.equal(body.subscription.endpoint, "https://fcm.googleapis.com/new");
   assert.deepEqual(body.subscription.keys, { p256dh: "new-p256dh", auth: "new-auth" });

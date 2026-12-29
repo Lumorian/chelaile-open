@@ -55,13 +55,20 @@ interface PollOptions {
   notify?: (alert: ReminderAlert, active: () => boolean) => Promise<void>;
 }
 
+const LOCAL_POLL_CONCURRENCY = 4;
+
 export async function pollLocalReminders({ current, change, query, notify }: PollOptions) {
-  for (const record of current()) {
+  const records = current();
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < records.length) await check(records[cursor++]);
+  };
+  async function check(record: WebReminder) {
     // 旧版记录没有版本号，首次重设时会取得新版本。检查时间和错误不参与比较。
     const matches = (r: WebReminder) =>
       r.id === record.id && r.ruleVersion === record.ruleVersion && r.createdAt === record.createdAt &&
       r.mode === "local" && r.status === "active";
-    if (!matches(record) || !current().some(matches)) continue;
+    if (!matches(record) || !current().some(matches)) return;
     // 等待写锁时也可能发生取消、过期、切换模式或同 ID 重建。
     const update = (patch: Partial<WebReminder>) => change((list) => {
       const latest = list.find(matches);
@@ -73,7 +80,7 @@ export async function pollLocalReminders({ current, change, query, notify }: Pol
     });
     if (record.expiresAt <= Date.now()) {
       await update({});
-      continue;
+      return;
     }
     try {
       const buses = await query(record);
@@ -81,7 +88,7 @@ export async function pollLocalReminders({ current, change, query, notify }: Pol
       const now = Date.now();
       if (!evaluation.fire) {
         await update({ lastCheckedAt: now, lastError: undefined });
-        continue;
+        return;
       }
       const alert = {
         id: record.id,
@@ -100,6 +107,7 @@ export async function pollLocalReminders({ current, change, query, notify }: Pol
       });
     }
   }
+  await Promise.all(Array.from({ length: Math.min(LOCAL_POLL_CONCURRENCY, records.length) }, worker));
 }
 
 export async function notifyLocal({ id, title, body, url }: ReminderAlert, active: () => boolean) {

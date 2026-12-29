@@ -6,7 +6,7 @@
  * - 提醒规则与状态的文案
  */
 import { api, ensureClientAuth, type ClientAuth, type PushSubscriptionPayload, type ServerReminderPayload } from "./api.ts";
-import { kvSet } from "./pwaDb.ts";
+import { kvSet, nextPushVersion } from "./pwaDb.ts";
 import type { ReminderKind } from "../../../packages/protocol/src/index.ts";
 
 /** 环境/权限类的推送不可用；与网络、服务端请求失败区分开，后者不应降级为本地提醒。 */
@@ -75,7 +75,28 @@ export async function saveSwContext(auth: ClientAuth, vapidPublicKey: string): P
 
 let swRegisterPromise: Promise<ServiceWorkerRegistration | null> | null = null;
 
-/** 注册 Service Worker（同源 /sw.js，作用域 /）。 */
+// register 成功只代表开始安装，预缓存失败时 ready 可能永远不返回。
+async function waitForActiveWorker(reg: ServiceWorkerRegistration): Promise<ServiceWorkerRegistration> {
+  const installing = reg.installing;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onChange: (() => void) | undefined;
+  try {
+    const failure = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("Service Worker 启动超时")), 10_000);
+      onChange = () => {
+        if (!reg.active && installing?.state === "redundant") reject(new Error("Service Worker 安装失败"));
+      };
+      installing?.addEventListener("statechange", onChange);
+      onChange();
+    });
+    return await Promise.race([navigator.serviceWorker.ready, failure]);
+  } finally {
+    clearTimeout(timer);
+    if (onChange) installing?.removeEventListener("statechange", onChange);
+  }
+}
+
+/** 注册 Service Worker（同源 /sw.js，作用域 /），只缓存成功激活的注册。 */
 export function registerServiceWorker(): Promise<ServiceWorkerRegistration | null> {
   if (swRegisterPromise) return swRegisterPromise;
   if (typeof navigator === "undefined" || !("serviceWorker" in navigator) || !window.isSecureContext) {
@@ -84,7 +105,7 @@ export function registerServiceWorker(): Promise<ServiceWorkerRegistration | nul
   }
   swRegisterPromise = navigator.serviceWorker
     .register("/sw.js", { scope: "/" })
-    .then(async (reg) => {
+    .then((reg) => {
       // 有新版本时提示等待中的 worker 立即接管
       if (reg.waiting) reg.waiting.postMessage({ type: "SKIP_WAITING" });
       reg.addEventListener("updatefound", () => {
@@ -96,7 +117,7 @@ export function registerServiceWorker(): Promise<ServiceWorkerRegistration | nul
           }
         });
       });
-      return reg;
+      return waitForActiveWorker(reg);
     })
     .catch((err) => {
       console.warn("Service Worker 注册失败", err);
@@ -148,9 +169,8 @@ export async function ensurePushSubscription(): Promise<PushSubscriptionPayload>
       );
     }
   }
-  const registered = await registerServiceWorker();
-  if (!registered) throw new Error("Service Worker 注册失败，请确认使用 HTTPS 且浏览器未禁用存储");
-  const reg = await navigator.serviceWorker.ready;
+  const reg = await registerServiceWorker();
+  if (!reg) throw new Error("Service Worker 启动失败，请检查网络和浏览器存储权限后重试");
   const { publicKey } = await api.pushVapidPublicKey();
   // SW 无页面上下文时也需要 token 与 VAPID 公钥来恢复订阅。
   try {
@@ -159,6 +179,8 @@ export async function ensurePushSubscription(): Promise<PushSubscriptionPayload>
   } catch (err) {
     console.warn("保存 Service Worker 推送上下文失败", err);
   }
+  // 先取版本再读取订阅，避免旧快照在异步等待后拿到比新轮换更大的版本。
+  const version = await nextPushVersion().catch(() => undefined);
   let subscription = await reg.pushManager.getSubscription();
   if (subscription) {
     const currentKey = subscription.options.applicationServerKey
@@ -180,7 +202,7 @@ export async function ensurePushSubscription(): Promise<PushSubscriptionPayload>
       applicationServerKey: urlBase64ToUint8Array(publicKey)
     });
   }
-  return subscriptionToPayload(subscription);
+  return { ...subscriptionToPayload(subscription), version };
 }
 
 /** 开启推送订阅并让服务端发一条测试通知。 */

@@ -19,6 +19,7 @@ export interface VapidKeys {
 
 export interface PushSubscriptionRecord {
   endpoint: string;
+  version?: number;
   keys: {
     p256dh: string;
     auth: string;

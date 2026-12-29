@@ -92,3 +92,24 @@ export function kvDelete(key: string): Promise<void> {
       })
   );
 }
+
+/** 在读取浏览器订阅前取号，和 SW 轮换共用读写事务顺序，不持锁等待网络。 */
+export async function nextPushVersion(): Promise<number> {
+  const db = await openPwaDb();
+  try {
+    return await new Promise<number>((resolve, reject) => {
+      const tx = db.transaction(PWA_STORE, "readwrite");
+      const store = tx.objectStore(PWA_STORE);
+      const request = store.get("pushVersion");
+      let version: number;
+      request.onsuccess = () => {
+        version = Math.max(Date.now(), (request.result ?? 0) + 1);
+        store.put(version, "pushVersion");
+      };
+      tx.oncomplete = () => resolve(version);
+      tx.onerror = tx.onabort = () => reject(tx.error ?? new Error("推送订阅版本写入失败"));
+    });
+  } finally {
+    db.close();
+  }
+}
