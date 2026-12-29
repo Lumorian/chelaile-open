@@ -54,6 +54,14 @@ test("Service Worker：无页面时也能在 pushsubscriptionchange 自行重订
   };
   let subscribed = false;
   const fetchCalls: Array<{ url: string; init: RequestInit }> = [];
+  const messages: unknown[] = [];
+  const windowClients = [
+    {
+      postMessage(message: unknown) {
+        messages.push(message);
+      }
+    }
+  ];
   const sandbox = {
     console,
     Uint8Array,
@@ -72,7 +80,7 @@ test("Service Worker：无页面时也能在 pushsubscriptionchange 自行重订
       addEventListener(type: string, handler: (event: unknown) => void) {
         listeners.set(type, handler);
       },
-      clients: { matchAll: async () => [] },
+      clients: { matchAll: async () => windowClients },
       registration: {
         pushManager: {
           getSubscription: async () => oldSubscription,
@@ -110,4 +118,68 @@ test("Service Worker：无页面时也能在 pushsubscriptionchange 自行重订
   assert.equal(body.oldEndpoint, "https://fcm.googleapis.com/old");
   assert.equal(body.subscription.endpoint, "https://fcm.googleapis.com/new");
   assert.deepEqual(body.subscription.keys, { p256dh: "new-p256dh", auth: "new-auth" });
+
+  // 页面请求重试但没有待同步记录（返回 false）时，必须通知 synced:false。
+  const messageHandler = listeners.get("message");
+  assert.ok(messageHandler, "必须注册 message 监听");
+  const retryWaits: Promise<unknown>[] = [];
+  messageHandler({
+    data: { type: "RETRY_PUSH_REFRESH" },
+    waitUntil(promise: Promise<unknown>) {
+      retryWaits.push(promise);
+    }
+  });
+  await Promise.all(retryWaits);
+  const lastMessage = messages[messages.length - 1] as { type?: string; synced?: boolean };
+  assert.equal(lastMessage.type, "pushsubscriptionchange");
+  assert.equal(lastMessage.synced, false);
+});
+
+test("Service Worker：应用壳完整缓存后自动 skipWaiting 接管，不依赖页面消息", async () => {
+  const source = await readFile(
+    fileURLToPath(new URL("../apps/web/public/sw.js", import.meta.url)),
+    "utf8"
+  );
+  const listeners = new Map<string, (event: unknown) => void>();
+  const cached: string[] = [];
+  let skipWaitingCalls = 0;
+  const sandbox = {
+    console,
+    Uint8Array,
+    atob: globalThis.atob,
+    Response,
+    URL,
+    caches: {
+      async open() {
+        return {
+          async addAll(items: string[]) {
+            cached.push(...items);
+          }
+        };
+      }
+    },
+    self: {
+      addEventListener(type: string, handler: (event: unknown) => void) {
+        listeners.set(type, handler);
+      },
+      async skipWaiting() {
+        skipWaitingCalls += 1;
+      },
+      clients: { matchAll: async () => [] },
+      registration: { pushManager: {} }
+    }
+  };
+  sandbox.self.self = sandbox.self;
+  vm.runInNewContext(source, sandbox);
+  const install = listeners.get("install");
+  assert.ok(install, "必须注册 install 监听");
+  const waits: Promise<unknown>[] = [];
+  install({
+    waitUntil(promise: Promise<unknown>) {
+      waits.push(promise);
+    }
+  });
+  await Promise.all(waits);
+  assert.ok(cached.includes("/index.html"));
+  assert.equal(skipWaitingCalls, 1, "安装完成后自动接管，不等待页面发送 SKIP_WAITING");
 });

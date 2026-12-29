@@ -1,4 +1,5 @@
 import { createServer, type IncomingMessage, type Server } from "node:http";
+import { isIP } from "node:net";
 import type { ServerResponse } from "node:http";
 import { readFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
@@ -62,6 +63,8 @@ export interface AppOptions {
   logEnabled?: boolean;
   rateLimits?: Partial<RateLimitRules>;
   trustProxy?: boolean;
+  allowedOrigins?: string[];
+  tokenTtlSeconds?: number;
   now?: () => number;
   sendPush?: typeof sendPush;
 }
@@ -128,7 +131,23 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
 /** 去掉推送订阅密钥、clientId 等敏感字段后的提醒视图。 */
 function publicReminder(r: ReminderRecord) {
   const { subscription: _subscription, clientId: _clientId, nextStationName, id, lineId, lineName, cityId, direction, stationName, stationOrder, advance, kind, createdAt, expiresAt, status, lastCheckedAt, lastAttemptAt, lastError, firedAt } = r;
-  return { id, lineId, lineName, cityId, direction, stationName, nextStationName, stationOrder, advance, kind, createdAt, expiresAt, status, lastCheckedAt, lastAttemptAt, lastError, firedAt };
+  // 仅暴露面向用户的固定错误文案，避免把上游错误/内部细节带回前端。
+  const PUBLIC_ERRORS = new Set([
+    "线路实时数据检查失败",
+    "推送服务请求失败，稍后重试",
+    "订阅已失效",
+    "提醒已过期"
+  ]);
+  const safeError = lastError && PUBLIC_ERRORS.has(lastError) ? lastError : lastError ? "提醒状态异常" : undefined;
+  return { id, lineId, lineName, cityId, direction, stationName, nextStationName, stationOrder, advance, kind, createdAt, expiresAt, status, lastCheckedAt, lastAttemptAt, lastError: safeError, firedAt };
+}
+
+function safeDecode(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    throw new BadRequest("请求路径编码无效");
+  }
 }
 
 function bearerToken(req: IncomingMessage): string | null {
@@ -147,6 +166,8 @@ interface ApiDeps {
   ctx: routes.RequestContext;
   send: typeof sendPush;
   logger: (message: string) => void;
+  now: () => number;
+  tokenTtlSeconds?: number;
 }
 
 function unauthorized(): ApiResponse {
@@ -170,11 +191,8 @@ async function handleApi(
         ok: true,
         data: {
           status: "ok",
-          upstream: deps.ctx.client.baseUrl,
-          upstreamApi: deps.ctx.client.apiBaseUrl,
           time: new Date().toISOString(),
-          pushConfigured: Boolean(deps.vapid.publicKey),
-          reminders: deps.store.reminders.filter((r) => r.status === "active").length
+          pushConfigured: Boolean(deps.vapid.publicKey)
         }
       }
     };
@@ -190,13 +208,22 @@ async function handleApi(
 
   if (path === "/api/client/register") {
     if (method !== "POST") return methodNotAllowed();
-    return { status: 201, body: { ok: true, data: createClientCredentials(deps.authSecret) } };
+    return {
+      status: 201,
+      body: {
+        ok: true,
+        data: createClientCredentials(deps.authSecret, {
+          nowMs: deps.now(),
+          ttlSeconds: deps.tokenTtlSeconds
+        })
+      }
+    };
   }
 
   if (path === "/api/push/test") {
     if (method !== "POST") return methodNotAllowed();
     const token = bearerToken(req);
-    const clientId = token ? verifyClientToken(token, deps.authSecret) : null;
+    const clientId = token ? verifyClientToken(token, deps.authSecret, deps.now()) : null;
     if (!clientId) return unauthorized();
     const raw = await readJsonBody(req);
     const subscription = validateSubscription(raw);
@@ -223,14 +250,14 @@ async function handleApi(
   if (path === "/api/push/refresh-subscription") {
     if (method !== "POST") return methodNotAllowed();
     const token = bearerToken(req);
-    const clientId = token ? verifyClientToken(token, deps.authSecret) : null;
+    const clientId = token ? verifyClientToken(token, deps.authSecret, deps.now()) : null;
     if (!clientId) return unauthorized();
     const raw = await readJsonBody(req);
     if (!raw || typeof raw !== "object") throw new BadRequest("请求体必须是对象");
     const body = raw as Record<string, unknown>;
     const subscription = validateSubscription(body.subscription);
     const oldEndpoint = typeof body.oldEndpoint === "string" && body.oldEndpoint ? body.oldEndpoint.slice(0, 2048) : undefined;
-    const updated = deps.store.updateSubscription(clientId, subscription, oldEndpoint);
+    const updated = deps.store.updateSubscription(clientId, subscription, oldEndpoint, deps.now());
     if (updated > 0) await deps.store.save();
     return { status: 200, body: { ok: true, data: { updated } } };
   }
@@ -238,18 +265,18 @@ async function handleApi(
   if (path === "/api/reminders") {
     if (isGet) {
       const token = bearerToken(req);
-      const clientId = token ? verifyClientToken(token, deps.authSecret) : null;
+      const clientId = token ? verifyClientToken(token, deps.authSecret, deps.now()) : null;
       if (!clientId) return unauthorized();
       const reminders = deps.store.listForClient(clientId).map(publicReminder);
       return { status: 200, body: { ok: true, data: { reminders } } };
     }
     if (method === "POST") {
       const token = bearerToken(req);
-      const clientId = token ? verifyClientToken(token, deps.authSecret) : null;
+      const clientId = token ? verifyClientToken(token, deps.authSecret, deps.now()) : null;
       if (!clientId) return unauthorized();
       const raw = await readJsonBody(req);
       const input = validateReminderInput(raw, { clientId });
-      const record = deps.store.add(input);
+      const record = deps.store.add(input, deps.now());
       await deps.store.save();
       return { status: 201, body: { ok: true, data: { reminder: publicReminder(record) } } };
     }
@@ -260,9 +287,9 @@ async function handleApi(
   if (reminderPath) {
     if (method !== "DELETE") return methodNotAllowed();
     const token = bearerToken(req);
-    const clientId = token ? verifyClientToken(token, deps.authSecret) : null;
+    const clientId = token ? verifyClientToken(token, deps.authSecret, deps.now()) : null;
     if (!clientId) return unauthorized();
-    const id = decodeURIComponent(reminderPath[1]);
+    const id = safeDecode(reminderPath[1]);
     if (!deps.store.remove(id, clientId)) {
       return { status: 404, body: { ok: false, error: "提醒不存在" } };
     }
@@ -301,23 +328,33 @@ async function handleApi(
   const lineRoute = path.match(/^\/api\/line\/([^/]+)\/route$/);
   if (lineRoute) {
     const cityId = str(url, "cityId", "241");
-    return { status: 200, body: { ok: true, ...(await routes.lineRoute(deps.ctx, decodeURIComponent(lineRoute[1]), cityId)) } };
+    return { status: 200, body: { ok: true, ...(await routes.lineRoute(deps.ctx, safeDecode(lineRoute[1]), cityId)) } };
   }
   const lineDetail = path.match(/^\/api\/line\/([^/]+)\/detail$/);
   if (lineDetail) {
     const cityId = str(url, "cityId", "241");
+    const hasLat = url.searchParams.has("lat");
+    const hasLng = url.searchParams.has("lng");
+    let geo: { lat: number; lng: number } | undefined;
+    if (hasLat || hasLng) {
+      const lat = num(url, "lat");
+      const lng = num(url, "lng");
+      if (lat < -90 || lat > 90 || lng < -180 || lng > 180) throw new BadRequest("经纬度超出有效范围");
+      geo = { lat, lng };
+    }
     return {
       status: 200,
       body: {
         ok: true,
         ...(await routes.lineDetail(deps.ctx, cityId, {
-          lineId: decodeURIComponent(lineDetail[1]),
+          lineId: safeDecode(lineDetail[1]),
           lineName: str(url, "lineName", ""),
           direction: str(url, "direction", "0"),
           stationName: str(url, "stationName", ""),
           nextStationName: str(url, "nextStationName", ""),
           lineNo: str(url, "lineNo", ""),
-          targetOrder: str(url, "targetOrder", "0")
+          targetOrder: str(url, "targetOrder", "0"),
+          geo
         }))
       }
     };
@@ -326,35 +363,94 @@ async function handleApi(
   if (station) {
     const cityId = str(url, "cityId", "241");
     const name = str(url, "name", "");
-    return { status: 200, body: { ok: true, ...(await routes.stationDetail(deps.ctx, cityId, decodeURIComponent(station[1]), name)) } };
+    return { status: 200, body: { ok: true, ...(await routes.stationDetail(deps.ctx, cityId, safeDecode(station[1]), name)) } };
   }
   return null;
+}
+
+function isKnownApiPath(path: string): boolean {
+  if (
+    path === "/api/health" ||
+    path === "/api/push/vapid-public-key" ||
+    path === "/api/client/register" ||
+    path === "/api/push/test" ||
+    path === "/api/push/refresh-subscription" ||
+    path === "/api/reminders" ||
+    path === "/api/cities" ||
+    path === "/api/locate" ||
+    path === "/api/lines" ||
+    path === "/api/nearby/lines" ||
+    path === "/api/nearby/stations"
+  ) {
+    return true;
+  }
+  return (
+    /^\/api\/reminders\/[^/]+$/.test(path) ||
+    /^\/api\/line\/[^/]+\/(route|detail)$/.test(path) ||
+    /^\/api\/station\/[^/]+$/.test(path)
+  );
 }
 
 function rateLimitBucket(method: string, path: string): RateLimitBucket {
   if (path === "/api/client/register") return "register";
   if (path === "/api/push/test") return "pushTest";
+  if (path === "/api/push/refresh-subscription") return "refresh";
   return method === "GET" || method === "HEAD" ? "read" : "write";
+}
+
+function normalizeIp(raw: string): string | null {
+  let ip = raw.trim();
+  if (!ip) return null;
+  if (ip.startsWith("[")) {
+    const end = ip.indexOf("]");
+    if (end > 0) ip = ip.slice(1, end);
+  } else {
+    const colons = ip.split(":").length - 1;
+    if (colons === 1) ip = ip.split(":")[0] ?? ip;
+  }
+  return isIP(ip) ? ip : null;
+}
+
+function requestProtocol(req: IncomingMessage, trustProxy: boolean): string {
+  if (trustProxy) {
+    const forwarded = req.headers["x-forwarded-proto"];
+    const raw = Array.isArray(forwarded) ? forwarded[forwarded.length - 1] : forwarded;
+    if (raw) {
+      const parts = raw.split(",");
+      const rightmost = (parts[parts.length - 1] ?? "").trim().toLowerCase();
+      if (rightmost === "http" || rightmost === "https") return rightmost + ":";
+    }
+  }
+  const encrypted = (req.socket as { encrypted?: boolean }).encrypted;
+  return encrypted ? "https:" : "http:";
 }
 
 function clientIp(req: IncomingMessage, trustProxy: boolean): string {
   if (trustProxy) {
     const forwarded = req.headers["x-forwarded-for"];
-    const first = Array.isArray(forwarded) ? forwarded[0] : forwarded;
-    if (first) {
-      const ip = first.split(",")[0]?.trim();
-      if (ip) return ip;
+    // X-Forwarded-For 的最右侧一项由最近的可信代理追加；左侧内容可被客户端伪造。
+    const raw = Array.isArray(forwarded) ? forwarded[forwarded.length - 1] : forwarded;
+    if (raw) {
+      const parts = raw.split(",");
+      const rightmost = normalizeIp(parts[parts.length - 1] ?? "");
+      if (rightmost) return rightmost;
     }
   }
   return req.socket.remoteAddress ?? "unknown";
 }
 
 async function serveStatic(webDist: string, path: string, res: ServerResponse): Promise<boolean> {
-  if (!existsSync(webDist)) return false;
+  const webRoot = resolve(webDist);
+  if (!existsSync(webRoot)) return false;
   const rel = path === "/" ? "/index.html" : path;
-  let file = resolve(webDist, "." + rel);
-  if (file !== webDist && !file.startsWith(webDist + sep)) return false;
-  if (!existsSync(file) || !extname(file)) file = join(webDist, "index.html");
+  let file = resolve(webRoot, "." + rel);
+  if (file !== webRoot && !file.startsWith(webRoot + sep)) return false;
+  if (!existsSync(file)) {
+    // 只有前端路由（无扩展名路径）才回退到 index.html；缺失的 js/css/图片等资源返回 404。
+    if (extname(path) || path === "/api" || path.startsWith("/api/")) return false;
+    file = join(webRoot, "index.html");
+    if (!existsSync(file)) return false;
+  }
   try {
     const buf = await readFile(file);
     res.writeHead(200, {
@@ -377,32 +473,62 @@ export function createApp(options: AppOptions): BuiltApp {
   const trustProxy = options.trustProxy ?? false;
   const send = options.sendPush ?? sendPush;
   const rules: RateLimitRules = { ...DEFAULT_RATE_LIMITS, ...(options.rateLimits ?? {}) };
-  const limiter = new RateLimiter(rules, options.now);
+  const now = options.now ?? Date.now;
+  const limiter = new RateLimiter(rules, now);
+  const allowedOrigins = new Set<string>([
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    ...(options.allowedOrigins ?? [])
+  ]);
   const deps: ApiDeps = {
     store: options.store,
     vapid: options.vapid,
     authSecret: options.authSecret,
     ctx,
     send,
-    logger
+    logger,
+    now,
+    tokenTtlSeconds: options.tokenTtlSeconds
   };
 
   async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const started = Date.now();
-    const url = new URL(req.url ?? "/", "http://" + (req.headers.host ?? "localhost"));
-    const path = url.pathname;
+    const started = now();
     const method = (req.method ?? "GET").toUpperCase();
-
-    res.setHeader("Access-Control-Allow-Origin", req.headers.origin ?? "*");
-    res.setHeader("Access-Control-Allow-Methods", "GET,POST,DELETE,OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+    const host = req.headers.host ?? "localhost";
+    let url: URL;
+    try {
+      url = new URL(req.url ?? "/", "http://" + host);
+    } catch {
+      sendJson(res, 400, { ok: false, error: "请求地址无效" });
+      return;
+    }
+    const path = url.pathname;
+    // 允许的 Origin 是动态值，所有响应都必须声明按 Origin 变化，避免缓存串用。
     res.setHeader("Vary", "Origin");
+
+    const originHeader = req.headers.origin;
+    const originAllowed = (() => {
+      if (!originHeader) return false;
+      try {
+        const parsed = new URL(originHeader);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+        if (allowedOrigins.has(parsed.origin)) return true;
+        return parsed.protocol === requestProtocol(req, trustProxy) && parsed.host === host;
+      } catch {
+        return false;
+      }
+    })();
+    if (originAllowed && originHeader) {
+      res.setHeader("Access-Control-Allow-Origin", originHeader);
+      res.setHeader("Access-Control-Allow-Methods", "GET,POST,DELETE,OPTIONS");
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+    }
     if (method === "OPTIONS") {
       res.writeHead(204).end();
       return;
     }
 
-    if (path.startsWith("/api/")) {
+    if (path === "/api" || path.startsWith("/api/")) {
       let status = 500;
       try {
         const bucket = rateLimitBucket(method, path);
@@ -419,7 +545,7 @@ export function createApp(options: AppOptions): BuiltApp {
         }
         const result = await handleApi(path, url, req, method, deps);
         if (!result) {
-          status = method !== "GET" && method !== "HEAD" ? 405 : 404;
+          status = isKnownApiPath(path) ? 405 : 404;
           sendJson(res, status, {
             ok: false,
             error: status === 405 ? "不支持的请求方法" : "未知接口: " + path
@@ -430,7 +556,7 @@ export function createApp(options: AppOptions): BuiltApp {
         sendJson(res, status, result.body);
       } catch (err) {
         status =
-          err instanceof BadRequest || err instanceof ReminderValidationError
+          err instanceof BadRequest || err instanceof ReminderValidationError || err instanceof URIError
             ? 400
             : err instanceof UpstreamError
               ? err.statusCode
@@ -439,13 +565,27 @@ export function createApp(options: AppOptions): BuiltApp {
                 : 500;
         const body = {
           ok: false,
-          error: status === 500 && !(err instanceof Error) ? "服务器内部错误" : err instanceof Error ? err.message : String(err),
+          error:
+            status === 400
+              ? err instanceof Error
+                ? err.message
+                : "请求参数无效"
+              : status === 502
+                ? "上游服务请求失败"
+                : status === 500
+                  ? "服务器内部错误"
+                  : err instanceof Error
+                    ? err.message
+                    : "请求失败",
           code: err instanceof ApiError ? err.status : undefined
         };
+        if (logEnabled && status >= 500 && !(err instanceof ApiError)) {
+          logger(`API 异常 ${path}: ${(err instanceof Error ? err.message : String(err)).replace(/[\r\n]+/g, " ").slice(0, 300)}`);
+        }
         sendJson(res, status, body);
       } finally {
         if (logEnabled) {
-          const ms = Date.now() - started;
+          const ms = now() - started;
           // 只记录 pathname，禁止把 query（旧版 clientId）或 Authorization 写入日志。
           logger(`${method} ${path} ${status} ${ms}ms`);
         }

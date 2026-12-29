@@ -46,7 +46,7 @@ function Shell() {
       <main className="content">
         {page.kind === "near" ? <NearbyView /> : null}
         {page.kind === "search" ? <SearchView /> : null}
-        {page.kind === "line" ? <LineView page={page} /> : null}
+        {page.kind === "line" ? <LineView key={page.cityId + ":" + page.lineId} page={page} /> : null}
         {page.kind === "station" ? <StationView page={page} /> : null}
         {page.kind === "fav" ? <FavoritesView /> : null}
         {page.kind === "settings" ? <SettingsView /> : null}

@@ -257,12 +257,13 @@ export class ChelaileClient {
         lat: geo.lat,
         lng: geo.lng
       },
-      { cryptoSigned: true }
+      { cryptoSigned: true, geo }
     );
 
     // 非韶关城市的 H5 线路详情只返回静态站点（buses=[]），但官方 App 的
-    // 明文 timeTable 接口仍有动态车辆。与 Android 端 Api.lineDetail 保持同一回退逻辑。
-    if ((detail.buses ?? []).length > 0) return detail;
+    // 明文 timeTable 接口仍有动态车辆；仅在非韶关 H5 无实时车辆时回退补全。
+    // 韶关 H5 已直接返回实时车辆（无车时也无需额外请求），因此跳过 241。
+    if (cityId === "241" || (detail.buses ?? []).length > 0) return detail;
     try {
       const dyn = await this.getLineTimeTable({
         lineId: input.lineId,
@@ -283,8 +284,8 @@ export class ChelaileClient {
         if (detail.depDesc?.includes("暂无车辆")) detail.depDesc = "";
       }
       if (detail.line && dyn.line) {
-        if ((dyn.line.state ?? 0) !== 0 || detail.line.state === -5) {
-          detail.line.state = dyn.line.state ?? 0;
+        if (typeof dyn.line.state === "number" && Number.isFinite(dyn.line.state)) {
+          detail.line.state = dyn.line.state;
         }
         const dynDesc = typeof dyn.line.desc === "string" ? dyn.line.desc : "";
         if (dynDesc && (!detail.line.desc || detail.line.desc.includes("暂无车辆"))) {
@@ -375,9 +376,9 @@ export class ChelaileClient {
   private async call<T>(
     path: string,
     extra: Record<string, string | number | undefined>,
-    opts: { cryptoSigned?: boolean } = {}
+    opts: { cryptoSigned?: boolean; geo?: GeoPoint } = {}
   ): Promise<T> {
-    const geo = { lat: this.geo.lat, lng: this.geo.lng };
+    const geo = opts.geo ?? { lat: this.geo.lat, lng: this.geo.lng };
     const params = { ...extra };
     if (opts.cryptoSigned) {
       const signed: Record<string, string | number | undefined> = {};

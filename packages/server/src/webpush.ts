@@ -6,7 +6,7 @@
  *
  * iOS 16.4+ 的 Safari 只对「添加到主屏幕」的 PWA 开放 Web Push，但协议与桌面/Android 相同。
  */
-import { createCipheriv, createECDH, createPrivateKey, hkdfSync, randomBytes, sign } from "node:crypto";
+import { createCipheriv, createECDH, createPrivateKey, createPublicKey, hkdfSync, randomBytes, sign } from "node:crypto";
 
 export interface VapidKeys {
   /** base64url 编码的未压缩 P-256 公钥（65 字节） */
@@ -77,7 +77,14 @@ export function toBase64Url(input: Uint8Array | Buffer | string): string {
 }
 
 export function fromBase64Url(input: string): Buffer {
-  return Buffer.from(input, B64URL);
+  if (typeof input !== "string" || !/^[A-Za-z0-9_-]+={0,2}$/.test(input)) {
+    throw new Error("无效的 base64url 编码");
+  }
+  const raw = input.replace(/=+$/, "");
+  if (raw.length % 4 === 1) throw new Error("无效的 base64url 编码");
+  const decoded = Buffer.from(raw, B64URL);
+  if (decoded.toString(B64URL).replace(/=+$/, "") !== raw) throw new Error("无效的 base64url 编码");
+  return decoded;
 }
 
 export function generateVapidKeys(): { publicKey: string; privateKey: string } {
@@ -89,19 +96,59 @@ export function generateVapidKeys(): { publicKey: string; privateKey: string } {
   };
 }
 
-function privateKeyObject(vapid: Pick<VapidKeys, "publicKey" | "privateKey">) {
-  const pub = fromBase64Url(vapid.publicKey);
-  if (pub.length !== 65 || pub[0] !== 0x04) throw new Error("VAPID 公钥必须是 65 字节未压缩 P-256 点");
-  return createPrivateKey({
+/** 使用 WebCrypto/JWK 校验未压缩 P-256 点是否有效（避免已弃用的 ECDH.setPublicKey）。 */
+export function validateP256PublicKey(raw: Buffer): ReturnType<typeof createPublicKey> {
+  if (raw.length !== 65 || raw[0] !== 0x04) throw new Error("P-256 公钥必须为 65 字节未压缩点");
+  return createPublicKey({
     key: {
       kty: "EC",
       crv: "P-256",
-      x: pub.subarray(1, 33).toString(B64URL),
-      y: pub.subarray(33, 65).toString(B64URL),
-      d: vapid.privateKey
+      x: raw.subarray(1, 33).toString("base64url"),
+      y: raw.subarray(33, 65).toString("base64url")
     },
     format: "jwk"
   });
+}
+
+function privateKeyObject(vapid: Pick<VapidKeys, "publicKey" | "privateKey">) {
+  const pub = fromBase64Url(vapid.publicKey);
+  try {
+    validateP256PublicKey(pub);
+  } catch {
+    throw new Error("VAPID 公钥必须是 65 字节未压缩 P-256 点");
+  }
+  const privRaw = fromBase64Url(vapid.privateKey);
+  if (privRaw.length !== 32) throw new Error("VAPID 私钥必须是 32 字节");
+  let key: ReturnType<typeof createPrivateKey>;
+  try {
+    key = createPrivateKey({
+      key: {
+        kty: "EC",
+        crv: "P-256",
+        d: privRaw.toString("base64url"),
+        x: pub.subarray(1, 33).toString("base64url"),
+        y: pub.subarray(33, 65).toString("base64url")
+      },
+      format: "jwk"
+    });
+  } catch {
+    throw new Error("VAPID 公钥或私钥无效");
+  }
+  try {
+    const derived = createPublicKey(key).export({ format: "jwk" }) as { x?: string; y?: string };
+    if (derived.x !== pub.subarray(1, 33).toString("base64url") || derived.y !== pub.subarray(33, 65).toString("base64url")) {
+      throw new Error("VAPID 公钥与私钥不匹配");
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes("不匹配")) throw err;
+    throw new Error("VAPID 公钥或私钥无效");
+  }
+  return key;
+}
+
+/** 校验 VAPID 密钥对格式、P-256 点有效性与公私钥匹配。 */
+export function validateVapidKeys(vapid: Pick<VapidKeys, "publicKey" | "privateKey">): void {
+  privateKeyObject(vapid);
 }
 
 /** 生成 VAPID Authorization 头与 TTL。 */
@@ -144,6 +191,11 @@ export function encryptPushPayload(
 ): { body: Buffer; salt: Buffer; serverPublicKey: Buffer } {
   const uaPublic = fromBase64Url(p256dh);
   if (uaPublic.length !== 65 || uaPublic[0] !== 0x04) throw new Error("push p256dh 必须是 65 字节未压缩 P-256 点");
+  try {
+    validateP256PublicKey(uaPublic);
+  } catch {
+    throw new Error("push p256dh 不是合法的 P-256 点");
+  }
   const auth = fromBase64Url(authSecret);
   if (auth.length !== 16) throw new Error("push auth secret 必须是 16 字节");
 
@@ -190,7 +242,7 @@ export async function sendPush(
   subscription: PushSubscriptionRecord,
   message: PushMessage,
   vapid: Pick<VapidKeys, "publicKey" | "privateKey" | "subject">,
-  options: { nowMs?: number; ttlSeconds?: number; fetchImpl?: typeof fetch } = {}
+  options: { nowMs?: number; ttlSeconds?: number; fetchImpl?: typeof fetch; timeoutMs?: number } = {}
 ): Promise<PushSendResult> {
   let endpoint: URL;
   try {
@@ -203,27 +255,32 @@ export async function sendPush(
     return { ok: false, status: 0, error: "推送端点不在允许的推送服务白名单中" };
   }
   let body: Buffer;
+  let headers: Record<string, string>;
   try {
     body = encryptPushPayload(JSON.stringify(message), subscription.keys.p256dh, subscription.keys.auth).body;
+    const vapidHeaders = buildVapidHeaders(vapid, subscription.endpoint, options.nowMs);
+    headers = {
+      ...vapidHeaders,
+      "Content-Encoding": "aes128gcm",
+      "Content-Type": "application/octet-stream",
+      Urgency: "high",
+      ...(options.ttlSeconds ? { TTL: String(options.ttlSeconds) } : {})
+    };
   } catch (err) {
     return { ok: false, status: 0, error: err instanceof Error ? err.message : String(err) };
   }
-  const vapidHeaders = buildVapidHeaders(vapid, subscription.endpoint, options.nowMs);
-  const headers: Record<string, string> = {
-    ...vapidHeaders,
-    "Content-Encoding": "aes128gcm",
-    "Content-Type": "application/octet-stream",
-    Urgency: "high",
-    ...(options.ttlSeconds ? { TTL: String(options.ttlSeconds) } : {})
-  };
   const fetchImpl = options.fetchImpl ?? fetch;
+  const controller = new AbortController();
+  const timeoutMs = options.timeoutMs ?? 10_000;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetchImpl(subscription.endpoint, {
       method: "POST",
       headers,
       body: new Uint8Array(body),
       // 不跟随重定向，避免被推送服务（或中间人）307 到内网/任意地址。
-      redirect: "manual"
+      redirect: "manual",
+      signal: controller.signal
     });
     const status = res.status;
     if (status === 200 || status === 201 || status === 202) return { ok: true, status };
@@ -238,6 +295,9 @@ export async function sendPush(
       error: `推送服务返回 ${status}${text ? "：" + text.slice(0, 200) : ""}`
     };
   } catch (err) {
-    return { ok: false, status: 0, error: err instanceof Error ? err.message : String(err) };
+    const aborted = err instanceof Error && err.name === "AbortError";
+    return { ok: false, status: 0, error: aborted ? `推送请求超时（${timeoutMs}ms）` : err instanceof Error ? err.message : String(err) };
+  } finally {
+    clearTimeout(timer);
   }
 }

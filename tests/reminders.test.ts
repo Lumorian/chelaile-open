@@ -170,7 +170,10 @@ test("validateSubscription / validateReminderInput：合法与非法输入", () 
   assert.equal(parsed.direction, 0);
   assert.equal(parsed.kind, "alight");
   assert.equal(parsed.ttlMinutes, 60);
-  assert.equal(validateReminderInput(makeRawInput({ advance: 0 })).advance, 0);
+  assert.equal(validateReminderInput(makeRawInput({ kind: "board", advance: 0 })).advance, 0);
+  assert.throws(() => validateReminderInput(makeRawInput({ advance: 0 })), ReminderValidationError);
+  assert.equal(validateReminderInput(makeRawInput({ ttlMinutes: null })).ttlMinutes, 60);
+  assert.equal(validateReminderInput(makeRawInput({ ttlMinutes: false })).ttlMinutes, 60);
 
   assert.equal(validateReminderInput(makeRawInput({ ttlMinutes: 999 })).ttlMinutes, 240);
   assert.equal(validateReminderInput(makeRawInput({ ttlMinutes: -3 })).ttlMinutes, 1);
@@ -234,19 +237,20 @@ test("ReminderStore：去重更新、数量上限、删除鉴权、列表排序�
     for (let i = 1; i < listed.length; i++) assert.ok(listed[i - 1].createdAt >= listed[i].createdAt);
     assert.equal(store.listForClient("client-b").length, 1);
 
-    // 订阅轮换：按 client 更新，oldEndpoint 过滤，error 恢复 active
+    // 订阅轮换：只更新 active 且未过期记录，不复活 error/fired/expired
     const oldEndpoint = second.subscription.endpoint;
     second.status = "error";
     second.lastError = "旧错误";
     const replacement = { endpoint: "https://fcm.googleapis.com/send/new-device", keys: makeSubscription().keys };
-    assert.equal(store.updateSubscription("client-b", replacement), 1);
+    assert.equal(store.updateSubscription("client-b", replacement, oldEndpoint, t0 + 20_000), 1);
     assert.equal(otherClient.subscription.endpoint, replacement.endpoint);
-    assert.equal(store.updateSubscription("client-a", replacement), listed.length);
-    assert.equal(second.status, "active");
-    assert.equal(second.lastError, undefined);
+    const activeClientA = store.reminders.filter((r) => r.clientId === "client-a" && r.status === "active").length;
+    assert.equal(store.updateSubscription("client-a", replacement, undefined, t0 + 20_000), activeClientA);
+    assert.equal(second.status, "error");
+    assert.equal(second.lastError, "旧错误");
+    assert.equal(second.subscription.endpoint, oldEndpoint);
     const noMatch = { endpoint: "https://fcm.googleapis.com/send/none", keys: replacement.keys };
-    assert.equal(store.updateSubscription("client-a", noMatch, oldEndpoint), 0);
-    assert.equal(second.subscription.endpoint, replacement.endpoint);
+    assert.equal(store.updateSubscription("client-a", noMatch, "https://fcm.googleapis.com/send/not-match", t0 + 20_000), 0);
 
     // 上限 10 条 active / client
     const capStore = new ReminderStore(join(dir, "cap.json"));
@@ -261,7 +265,7 @@ test("ReminderStore：去重更新、数量上限、删除鉴权、列表排序�
     const reloaded = new ReminderStore(file);
     await reloaded.load();
     assert.equal(reloaded.reminders.length, store.reminders.length);
-    assert.equal(reloaded.listForClient("client-b")[0].subscription.endpoint, replacement.endpoint);
+    assert.equal(reloaded.listForClient("client-b").find((r) => r.id === otherClient.id)!.subscription.endpoint, replacement.endpoint);
     assert.equal(reloaded.listForClient("client-a").some((r) => r.id === first.id && r.status === "fired"), true);
 
     // 损坏文件回退为空
@@ -363,7 +367,7 @@ test("ReminderEngine：触发成功→fired、只推送一次、失败重试、4
   sendCalls = 0;
   await engine.tick();
   assert.equal(retryRecord.status, "active");
-  assert.equal(retryRecord.lastError, "上游推送失败");
+  assert.equal(retryRecord.lastError, "推送服务请求失败，稍后重试");
   assert.equal(retryRecord.lastAttemptAt, now);
   assert.equal(retryRecord.firedAt, undefined);
   assert.equal(checkCalls, 1);
@@ -390,7 +394,7 @@ test("ReminderEngine：触发成功→fired、只推送一次、失败重试、4
   checkCalls = 0;
   await engine.tick();
   assert.equal(goneRecord.status, "expired");
-  assert.equal(goneRecord.lastError, "订阅已失效：Gone");
+  assert.equal(goneRecord.lastError, "订阅已失效");
   assert.equal(checkCalls, 1);
 
   // 检查异常：保留 active、记录 lastError、不调用发送、不进入发送重试冷却
@@ -403,7 +407,7 @@ test("ReminderEngine：触发成功→fired、只推送一次、失败重试、4
   sendCalls = 0;
   await engine.tick();
   assert.equal(errorRecord.status, "active");
-  assert.equal(errorRecord.lastError, "上游接口超时");
+  assert.equal(errorRecord.lastError, "线路实时数据检查失败");
   assert.equal(errorRecord.lastAttemptAt, undefined);
   assert.equal(checkCalls, 1);
   assert.equal(sendCalls, 0);
@@ -492,7 +496,7 @@ test("WebPush：RFC 8291 aes128gcm 加密可被模拟浏览器端解密", () => 
   const dec2 = decryptPushBody(enc2.body, ua.p256dh, ua.auth, ua.ecdh);
   assert.deepEqual([...Buffer.from(dec2, "utf8")], [1, 2, 3, 4]);
 
-  assert.throws(() => encryptPushPayload("x", "bad", ua.auth), /p256dh/);
+  assert.throws(() => encryptPushPayload("x", "bad", ua.auth), /p256dh|无效|base64url/i);
   assert.throws(() => encryptPushPayload("x", ua.p256dh, toBase64Url(randomBytes(15))), /auth/);
   assert.throws(() => encryptPushPayload("x".repeat(5000), ua.p256dh, ua.auth), /负载过大/);
 });

@@ -10,22 +10,40 @@ const APP_SHELL = [
   "/icons/apple-touch-icon.png"
 ];
 
+// 构建时由 vite.config.ts 替换为完整 precache 清单和内容 hash 版本；
+// 只有新缓存完整写入后 install 才会成功，失败时旧缓存与旧 SW 继续提供服务。
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    caches
-      .open(CACHE_NAME)
-      .then((cache) => cache.addAll(APP_SHELL))
-      .catch(() => undefined)
-      .then(() => self.skipWaiting())
+    (async () => {
+      const cache = await caches.open(CACHE_NAME);
+      await cache.addAll(APP_SHELL);
+      // 应用壳完整缓存后再接管：即使没有页面打开也立即激活新 SW，
+      // 避免 pushsubscriptionchange 仍由旧版本 SW 处理而丢失。
+      await self.skipWaiting();
+    })()
   );
 });
 
 self.addEventListener("activate", (event) => {
   event.waitUntil(
-    caches
-      .keys()
-      .then((keys) => Promise.all(keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key))))
-      .then(() => self.clients.claim())
+    (async () => {
+      const cache = await caches.open(CACHE_NAME);
+      if (!(await cache.match("/index.html"))) {
+        throw new Error("应用壳缓存不完整，保留旧版本");
+      }
+      const keys = await caches.keys();
+      await Promise.all(
+        keys
+          .filter((key) => key.startsWith("chelaile-shell-") && key !== CACHE_NAME)
+          .map((key) => caches.delete(key))
+      );
+      await self.clients.claim();
+      try {
+        await retryPendingRefresh();
+      } catch {
+        // 保留 pending，等待下次页面打开或 SW 再次激活
+      }
+    })()
   );
 });
 
@@ -64,6 +82,16 @@ self.addEventListener("fetch", (event) => {
   }
 });
 
+function safeTargetUrl(raw) {
+  try {
+    const target = new URL(typeof raw === "string" && raw ? raw : "/#/near", self.location.origin);
+    if (target.origin !== self.location.origin) return "/#/near";
+    return target.pathname + target.search + target.hash;
+  } catch {
+    return "/#/near";
+  }
+}
+
 self.addEventListener("push", (event) => {
   let data = {};
   try {
@@ -80,24 +108,35 @@ self.addEventListener("push", (event) => {
     renotify: Boolean(data.tag),
     requireInteraction: true,
     vibrate: [180, 80, 180],
-    data: { url: data.url || "/#/near" }
+    data: { url: safeTargetUrl(data.url) }
   };
-  event.waitUntil(self.registration.showNotification(title, options));
+  event.waitUntil(
+    Promise.all([
+      self.registration.showNotification(title, options),
+      retryPendingRefresh().catch(() => false)
+    ])
+  );
 });
 
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
-  const target = (event.notification.data && event.notification.data.url) || "/#/near";
+  const target = safeTargetUrl(event.notification.data && event.notification.data.url);
   const targetUrl = new URL(target, self.location.origin).href;
   event.waitUntil(
     self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clients) => {
       for (const client of clients) {
-        if (client.url.startsWith(self.location.origin)) {
-          if ("navigate" in client) {
-            return client.navigate(targetUrl).then(() => client.focus()).catch(() => client.focus());
-          }
-          return client.focus();
+        // 仅允许复用同源页面，避免把通知点击跳转到其他来源的窗口。
+        let sameOrigin = false;
+        try {
+          sameOrigin = new URL(client.url).origin === self.location.origin;
+        } catch {
+          sameOrigin = false;
         }
+        if (!sameOrigin) continue;
+        if ("navigate" in client) {
+          return client.navigate(targetUrl).then(() => client.focus()).catch(() => client.focus());
+        }
+        return client.focus();
       }
       return self.clients.openWindow(targetUrl);
     })
@@ -105,13 +144,30 @@ self.addEventListener("notificationclick", (event) => {
 });
 
 self.addEventListener("message", (event) => {
-  if (event.data && event.data.type === "SKIP_WAITING") self.skipWaiting();
+  const type = event.data && event.data.type;
+  if (type === "SKIP_WAITING") {
+    self.skipWaiting();
+    return;
+  }
+  if (type === "PUSH_REFRESH_SYNCED") {
+    event.waitUntil(kvDelete(PENDING_REFRESH_KEY).catch(() => undefined));
+    return;
+  }
+  if (type === "RETRY_PUSH_REFRESH") {
+    event.waitUntil(
+      retryPendingRefresh()
+        .then((synced) => notifyClients({ type: "pushsubscriptionchange", synced: Boolean(synced) }))
+        .catch(() => notifyClients({ type: "pushsubscriptionchange", synced: false }))
+    );
+  }
 });
 
 // ---------- 推送订阅轮换：无页面打开时也由 SW 自行恢复并更新服务端 ----------
 const PWA_DB_NAME = "chelaile-pwa";
 const PWA_DB_VERSION = 1;
 const PWA_STORE = "kv";
+const PENDING_REFRESH_KEY = "pendingPushRefresh";
+const REFRESH_ENDPOINT = "/api/push/refresh-subscription";
 
 function openPwaDb() {
   return new Promise((resolve, reject) => {
@@ -155,6 +211,50 @@ function kvGet(key) {
   );
 }
 
+function kvSet(key, value) {
+  return openPwaDb().then(
+    (db) =>
+      new Promise((resolve, reject) => {
+        const tx = db.transaction(PWA_STORE, "readwrite");
+        tx.objectStore(PWA_STORE).put(value, key);
+        tx.oncomplete = () => {
+          db.close();
+          resolve();
+        };
+        tx.onerror = () => {
+          db.close();
+          reject(tx.error || new Error("写入失败"));
+        };
+        tx.onabort = () => {
+          db.close();
+          reject(tx.error || new Error("写入中止"));
+        };
+      })
+  );
+}
+
+function kvDelete(key) {
+  return openPwaDb().then(
+    (db) =>
+      new Promise((resolve, reject) => {
+        const tx = db.transaction(PWA_STORE, "readwrite");
+        tx.objectStore(PWA_STORE).delete(key);
+        tx.oncomplete = () => {
+          db.close();
+          resolve();
+        };
+        tx.onerror = () => {
+          db.close();
+          reject(tx.error || new Error("删除失败"));
+        };
+        tx.onabort = () => {
+          db.close();
+          reject(tx.error || new Error("删除中止"));
+        };
+      })
+  );
+}
+
 function urlBase64ToUint8Array(value) {
   const padding = "=".repeat((4 - (value.length % 4)) % 4);
   const base64 = (value + padding).replace(/-/g, "+").replace(/_/g, "/");
@@ -168,6 +268,56 @@ function notifyClients(message) {
   return self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clients) => {
     for (const client of clients) client.postMessage(message);
   });
+}
+
+async function sendSubscriptionRefresh(payload, token) {
+  const response = await fetch(REFRESH_ENDPOINT, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: "Bearer " + token
+    },
+    body: JSON.stringify(payload)
+  });
+  if (!response.ok) throw new Error("更新服务端推送订阅失败（" + response.status + "）");
+  return response;
+}
+
+function wait(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** 带有限退避重试地同步新订阅；失败后由调用方持久化 pending 等待下次重试。 */
+async function sendSubscriptionRefreshWithRetry(payload, token) {
+  let lastError;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      await sendSubscriptionRefresh(payload, token);
+      return;
+    } catch (err) {
+      lastError = err;
+      if (attempt < 2) await wait(300 * (attempt + 1));
+    }
+  }
+  throw lastError;
+}
+
+/** 重试上次失败或中断的订阅同步；成功则清除 pending。 */
+async function retryPendingRefresh() {
+  const pending = await kvGet(PENDING_REFRESH_KEY);
+  if (!pending || typeof pending !== "object" || !pending.subscription) return false;
+  const clientAuth = await kvGet("clientAuth");
+  if (!clientAuth || typeof clientAuth.token !== "string" || !clientAuth.token) return false;
+  const payload = { subscription: pending.subscription };
+  if (pending.oldEndpoint) payload.oldEndpoint = pending.oldEndpoint;
+  try {
+    await sendSubscriptionRefreshWithRetry(payload, clientAuth.token);
+  } catch {
+    return false;
+  }
+  await kvDelete(PENDING_REFRESH_KEY);
+  await notifyClients({ type: "pushsubscriptionchange", synced: true });
+  return true;
 }
 
 async function handlePushSubscriptionChange(event) {
@@ -214,15 +364,15 @@ async function handlePushSubscriptionChange(event) {
 
   const payload = { subscription: { endpoint, keys: { p256dh, auth: authKey } } };
   if (oldEndpoint) payload.oldEndpoint = oldEndpoint;
-  const response = await fetch("/api/push/refresh-subscription", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: "Bearer " + clientAuth.token
-    },
-    body: JSON.stringify(payload)
-  });
-  if (!response.ok) throw new Error("更新服务端推送订阅失败（" + response.status + "）");
+  try {
+    await sendSubscriptionRefreshWithRetry(payload, clientAuth.token);
+  } catch (err) {
+    // 持久化待同步订阅，新的 endpoint 不能丢；页面下次打开或 SW 再次激活/收到推送时重试。
+    await kvSet(PENDING_REFRESH_KEY, payload).catch(() => undefined);
+    await notifyClients({ type: "pushsubscriptionchange", synced: false });
+    throw err;
+  }
+  await kvDelete(PENDING_REFRESH_KEY).catch(() => undefined);
   await notifyClients({ type: "pushsubscriptionchange", synced: true });
 }
 

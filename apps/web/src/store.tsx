@@ -4,6 +4,7 @@ import { api, setDemoEnabled, type ServerReminderPayload } from "./api.ts";
 import {
   ensurePushSubscription,
   getPushEnvironment,
+  PushFallbackError,
   reminderUrlFor,
   type ReminderStatus
 } from "./push.ts";
@@ -108,6 +109,14 @@ function writeJson(key: string, value: unknown): void {
   }
 }
 
+function safeDecodePart(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
 function initialGeoMeta(): GeoMeta {
   const saved = readJson<GeoMeta | null>(LS.geoMeta, null);
   if (saved && (saved.source === "default" || saved.source === "locate" || saved.source === "manual" || saved.source === "saved")) {
@@ -130,7 +139,7 @@ export function parseHash(hash: string): Page {
   if (parts[0] === "line" && parts[1]) {
     return {
       kind: "line",
-      lineId: decodeURIComponent(parts[1]),
+      lineId: safeDecodePart(parts[1]),
       lineName: params.get("name") ?? "",
       startSn: params.get("start") ?? "",
       endSn: params.get("end") ?? "",
@@ -140,7 +149,7 @@ export function parseHash(hash: string): Page {
   if (parts[0] === "station" && parts[1]) {
     return {
       kind: "station",
-      physicalStId: decodeURIComponent(parts[1]),
+      physicalStId: safeDecodePart(parts[1]),
       name: params.get("name") ?? "",
       cityId: params.get("cityId") ?? ""
     };
@@ -172,6 +181,38 @@ export function toHash(page: Page): string {
   }
 }
 
+function isPage(value: unknown): value is Page {
+  if (!value || typeof value !== "object") return false;
+  const page = value as Record<string, unknown>;
+  if (page.kind === "near" || page.kind === "search" || page.kind === "fav" || page.kind === "settings") return true;
+  if (page.kind === "line") {
+    return (
+      typeof page.lineId === "string" &&
+      page.lineId.length > 0 &&
+      typeof page.lineName === "string" &&
+      typeof page.startSn === "string" &&
+      typeof page.endSn === "string" &&
+      typeof page.cityId === "string"
+    );
+  }
+  if (page.kind === "station") {
+    return (
+      typeof page.physicalStId === "string" &&
+      page.physicalStId.length > 0 &&
+      typeof page.name === "string" &&
+      typeof page.cityId === "string"
+    );
+  }
+  return false;
+}
+
+function samePage(a: Page, b: Page): boolean {
+  if (a.kind !== b.kind) return false;
+  if (a.kind === "line" && b.kind === "line") return a.lineId === b.lineId && a.cityId === b.cityId;
+  if (a.kind === "station" && b.kind === "station") return a.physicalStId === b.physicalStId && a.cityId === b.cityId;
+  return true;
+}
+
 /** 启动时：URL 有明确路由则用 URL；从主屏幕/根路径打开则恢复上次的线路/站点/页面。 */
 function initialPage(): Page {
   const hash = typeof location !== "undefined" ? location.hash : "";
@@ -180,8 +221,8 @@ function initialPage(): Page {
   // 只有从根路径 / 打开（无 hash）时才恢复上次页面。
   const hasExplicitRoute = Boolean(hash && hash !== "#" && hash !== "#/");
   if (hasExplicitRoute) return fromHash;
-  const saved = readJson<Page | null>(LS.lastPage, null);
-  if (saved && (saved.kind === "line" || saved.kind === "station" || saved.kind === "search" || saved.kind === "fav")) {
+  const saved = readJson<unknown>(LS.lastPage, null);
+  if (isPage(saved) && (saved.kind === "line" || saved.kind === "station" || saved.kind === "search" || saved.kind === "fav")) {
     return saved;
   }
   return fromHash;
@@ -215,10 +256,17 @@ function mapServerReminder(r: ServerReminderPayload): WebReminder {
 }
 
 function sameRule(
-  a: { lineId: string; direction: number; stationOrder: number; kind: ReminderKind; advance: number },
-  b: { lineId: string; direction: number; stationOrder: number; kind: ReminderKind; advance: number }
+  a: { cityId: string; lineId: string; direction: number; stationOrder: number; kind: ReminderKind; advance: number },
+  b: { cityId: string; lineId: string; direction: number; stationOrder: number; kind: ReminderKind; advance: number }
 ): boolean {
-  return a.lineId === b.lineId && a.direction === b.direction && a.stationOrder === b.stationOrder && a.kind === b.kind && a.advance === b.advance;
+  return (
+    a.cityId === b.cityId &&
+    a.lineId === b.lineId &&
+    a.direction === b.direction &&
+    a.stationOrder === b.stationOrder &&
+    a.kind === b.kind &&
+    a.advance === b.advance
+  );
 }
 
 interface StoreValue {
@@ -226,6 +274,9 @@ interface StoreValue {
   navigate: (page: Page) => void;
   back: () => void;
   cities: City[];
+  citiesLoading: boolean;
+  citiesError: string | null;
+  retryCities: () => void;
   city: City | null;
   setCity: (city: City) => void;
   geo: GeoPoint;
@@ -262,6 +313,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   pageRef.current = page;
   const [history, setHistory] = useState<Page[]>([]);
   const [cities, setCities] = useState<City[]>([]);
+  const [citiesLoading, setCitiesLoading] = useState(true);
+  const [citiesError, setCitiesError] = useState<string | null>(null);
+  const [citiesTick, setCitiesTick] = useState(0);
   const [city, setCityState] = useState<City | null>(() => readJson<City | null>(LS.city, null));
   const [geo, setGeoState] = useState<GeoPoint>(() => readJson<GeoPoint>(LS.geo, DEFAULT_GEO));
   const [geoMeta, setGeoMetaState] = useState<GeoMeta>(() => initialGeoMeta());
@@ -287,7 +341,16 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const initialHash = toHash(pageRef.current);
     if (location.hash !== initialHash) location.replace(initialHash);
-    const onHash = () => setPage(parseHash(location.hash));
+    const onHash = () => {
+      const next = parseHash(location.hash);
+      if (samePage(pageRef.current, next)) return;
+      setPage(next);
+      // 浏览器后退与内部返回栈同步：如果目标正好是栈顶，则弹出一层。
+      setHistory((h) => {
+        const last = h[h.length - 1];
+        return last && samePage(last, next) ? h.slice(0, -1) : h;
+      });
+    };
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
@@ -472,47 +535,60 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
       const env = getPushEnvironment();
       if (env.supported) {
+        let subscription: Awaited<ReturnType<typeof ensurePushSubscription>>;
         try {
-          const subscription = await ensurePushSubscription();
-          const result = await api.createReminder({
-            subscription,
-            lineId: input.lineId,
-            lineName: input.lineName,
-            cityId: input.cityId,
-            direction,
-            stationName: input.stationName,
-            nextStationName: input.nextStationName,
-            stationOrder: input.stationOrder,
-            advance: input.advance,
-            kind: input.kind,
-            ttlMinutes
-          });
-          const mapped = mapServerReminder(result.reminder);
-          setServerReminders((prev) => [mapped, ...prev.filter((r) => r.id !== mapped.id)]);
-          // 若之前因推送不可用创建过同规则本地提醒，升级后移除避免重复
-          setLocalReminders((prev) => {
-            const next = prev.filter(
-              (r) =>
-                !(
-                  r.status === "active" &&
-                  sameRule(r, { lineId: input.lineId, direction, stationOrder: input.stationOrder, kind: input.kind, advance: input.advance })
-                )
-            );
-            if (next.length !== prev.length) saveLocalReminders(next);
-            return next;
-          });
-          return {
-            mode: "push",
-            message: "已开启后台提醒：服务端每 15 秒检查一次，应用退到后台也会推送"
-          };
+          subscription = await ensurePushSubscription();
         } catch (err) {
-          const reason = err instanceof Error ? err.message : "推送不可用";
-          upsertLocal(makeLocal(reason));
-          return {
-            mode: "local",
-            message: `系统推送未开启（${reason}），已改用本地提醒：应用在前台时每 15 秒检查一次`
-          };
+          if (err instanceof PushFallbackError) {
+            const reason = err.message || "推送不可用";
+            upsertLocal(makeLocal(reason));
+            return {
+              mode: "local",
+              message: `系统推送未开启（${reason}），已改用本地提醒：应用在前台时每 15 秒检查一次`
+            };
+          }
+          // 网络、Service Worker 注册等错误不能伪装成“推送未开启”，交给调用方提示并允许重试。
+          throw err;
         }
+        // 服务端校验失败、限流、鉴权等错误直接上抛，不静默创建重复的本地提醒。
+        const result = await api.createReminder({
+          subscription,
+          lineId: input.lineId,
+          lineName: input.lineName,
+          cityId: input.cityId,
+          direction,
+          stationName: input.stationName,
+          nextStationName: input.nextStationName,
+          stationOrder: input.stationOrder,
+          advance: input.advance,
+          kind: input.kind,
+          ttlMinutes
+        });
+        const mapped = mapServerReminder(result.reminder);
+        setServerReminders((prev) => [mapped, ...prev.filter((r) => r.id !== mapped.id)]);
+        // 若之前因推送不可用创建过同规则本地提醒，升级后移除避免重复
+        setLocalReminders((prev) => {
+          const next = prev.filter(
+            (r) =>
+              !(
+                r.status === "active" &&
+                sameRule(r, {
+                  cityId: input.cityId,
+                  lineId: input.lineId,
+                  direction,
+                  stationOrder: input.stationOrder,
+                  kind: input.kind,
+                  advance: input.advance
+                })
+              )
+          );
+          if (next.length !== prev.length) saveLocalReminders(next);
+          return next;
+        });
+        return {
+          mode: "push",
+          message: "已开启后台提醒：服务端每 15 秒检查一次，应用退到后台也会推送"
+        };
       }
 
       const reason = env.reason ?? "当前环境不支持 Web Push";
@@ -561,6 +637,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           subscription,
           oldEndpoint
         });
+        // 页面侧补偿同步成功后通知 SW 清理待同步订阅。
+        if ("serviceWorker" in navigator) {
+          const reg = await navigator.serviceWorker.ready.catch(() => undefined);
+          reg?.active?.postMessage({ type: "PUSH_REFRESH_SYNCED" });
+        }
         if (!cancelled && res.updated > 0) await refreshReminders();
       } catch {
         // 同步失败不影响现有提醒
@@ -599,7 +680,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             stationName: r.stationName,
             nextStationName: r.nextStationName,
             targetOrder: r.stationOrder,
-            cityId: r.cityId
+            cityId: r.cityId,
+            lat: geo.lat,
+            lng: geo.lng
           });
           const evaluation = evaluateReminder(detail.buses ?? [], {
             lineName: r.lineName,
@@ -659,7 +742,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [updateLocal]);
+  }, [updateLocal, geo.lat, geo.lng]);
 
   // 应用内提醒横幅 15 秒后自动收起
   useEffect(() => {
@@ -720,6 +803,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       navigate,
       back,
       cities,
+      citiesLoading,
+      citiesError,
+      retryCities: () => setCitiesTick((n) => n + 1),
       city,
       setCity,
       geo,
@@ -752,6 +838,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       navigate,
       back,
       cities,
+      citiesLoading,
+      citiesError,
+      citiesTick,
       city,
       setCity,
       geo,
@@ -792,21 +881,32 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     };
     if (demoMode) {
       setCities(demoCities);
+      setCitiesError(null);
+      setCitiesLoading(false);
       chooseCity(demoCities);
       return;
     }
+    setCitiesLoading(true);
+    setCitiesError(null);
     api
       .cities()
       .then((list) => {
         if (!alive) return;
         setCities(list);
         chooseCity(list);
+        setCitiesError(null);
       })
-      .catch(() => undefined);
+      .catch((err) => {
+        if (!alive) return;
+        setCitiesError(err instanceof Error ? err.message : "城市列表加载失败");
+      })
+      .finally(() => {
+        if (alive) setCitiesLoading(false);
+      });
     return () => {
       alive = false;
     };
-  }, [demoMode]);
+  }, [demoMode, citiesTick]);
 
   return <StoreContext.Provider value={value}>{children}</StoreContext.Provider>;
 }

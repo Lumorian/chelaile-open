@@ -1,6 +1,6 @@
 /** 进程内滑动窗口限流（按 IP + 路由分组）。 */
 
-export type RateLimitBucket = "register" | "pushTest" | "read" | "write";
+export type RateLimitBucket = "register" | "pushTest" | "refresh" | "read" | "write";
 
 export interface RateLimitRule {
   limit: number;
@@ -13,6 +13,7 @@ export const DEFAULT_RATE_LIMITS: RateLimitRules = {
   // 同一 IP 每小时最多注册 30 个客户端（正常用户只需 1 次；防止脚本刷 clientId）。
   register: { limit: 30, windowMs: 60 * 60_000 },
   pushTest: { limit: 10, windowMs: 60_000 },
+  refresh: { limit: 20, windowMs: 60_000 },
   read: { limit: 240, windowMs: 60_000 },
   write: { limit: 30, windowMs: 60_000 }
 };
@@ -27,10 +28,16 @@ export class RateLimiter {
   private readonly hits = new Map<string, number[]>();
   private readonly rules: RateLimitRules;
   private readonly now: () => number;
+  private readonly maxKeys: number;
 
-  constructor(rules: RateLimitRules = DEFAULT_RATE_LIMITS, now: () => number = Date.now) {
+  constructor(
+    rules: RateLimitRules = DEFAULT_RATE_LIMITS,
+    now: () => number = Date.now,
+    maxKeys = 10_000
+  ) {
     this.rules = rules;
     this.now = now;
+    this.maxKeys = Number.isFinite(maxKeys) && maxKeys >= 1 ? Math.floor(maxKeys) : 10_000;
   }
 
   check(bucket: RateLimitBucket, key: string): RateLimitResult {
@@ -38,7 +45,10 @@ export class RateLimiter {
     const now = this.now();
     const cutoff = now - rule.windowMs;
     const mapKey = `${bucket}:${key}`;
-    const timestamps = (this.hits.get(mapKey) ?? []).filter((t) => t > cutoff);
+    const previous = this.hits.get(mapKey);
+    // 命中即移到 Map 尾部，保证淘汰顺序是最近最少使用。
+    if (previous) this.hits.delete(mapKey);
+    const timestamps = (previous ?? []).filter((t) => t > cutoff);
     if (timestamps.length >= rule.limit) {
       this.hits.set(mapKey, timestamps);
       const oldest = timestamps[0] ?? now;
@@ -50,7 +60,14 @@ export class RateLimiter {
     }
     timestamps.push(now);
     this.hits.set(mapKey, timestamps);
-    if (this.hits.size > 10_000) this.cleanup(now);
+    if (this.hits.size > this.maxKeys) {
+      this.cleanup(now);
+      while (this.hits.size > this.maxKeys) {
+        const oldestKey = this.hits.keys().next().value as string | undefined;
+        if (oldestKey === undefined) break;
+        this.hits.delete(oldestKey);
+      }
+    }
     return { allowed: true, retryAfterSeconds: 0, remaining: rule.limit - timestamps.length };
   }
 

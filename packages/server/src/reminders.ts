@@ -4,8 +4,8 @@
  * 流程与 Android ReminderService 一致，只是把轮询放到自己的 VPS 上：
  * 手机后台被 iOS 冻结 / 断网时，服务端依然会按规则检查并推送。
  */
-import { randomBytes } from "node:crypto";
-import { mkdir, readFile, writeFile, rename } from "node:fs/promises";
+import { createPublicKey, randomBytes } from "node:crypto";
+import { chmod, mkdir, readFile, writeFile, rename } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { BusInfo } from "@chelaile/protocol";
 import { evaluateReminder } from "@chelaile/protocol";
@@ -15,7 +15,7 @@ import type {
   PushSubscriptionRecord,
   VapidKeys
 } from "./webpush.ts";
-import { fromBase64Url, generateVapidKeys, isAllowedPushEndpoint } from "./webpush.ts";
+import { fromBase64Url, generateVapidKeys, isAllowedPushEndpoint, validateVapidKeys } from "./webpush.ts";
 
 export type ReminderKind = "board" | "alight";
 export type ReminderStatus = "active" | "fired" | "expired" | "error";
@@ -61,12 +61,16 @@ export class ReminderValidationError extends Error {}
 
 export const MAX_ACTIVE_PER_CLIENT = 10;
 export const MAX_ACTIVE_TOTAL = 200;
+export const MAX_TOTAL_RECORDS = 2000;
+const MAX_RECORDS_PER_CLIENT = 100;
 const MAX_TTL_MINUTES = 240;
 const DEFAULT_TTL_MINUTES = 60;
 
 export interface ReminderStoreOptions {
   /** 全服务全局 active 提醒上限，防止通过不断生成新 clientId 耗尽资源。 */
   maxActiveTotal?: number;
+  /** 含已触发/过期/失败记录在内的总存储上限。 */
+  maxTotalRecords?: number;
 }
 
 function asString(value: unknown, field: string, max = 160): string {
@@ -104,10 +108,20 @@ export function validateSubscription(value: unknown): PushSubscriptionRecord {
   const p256dh = asString(k.p256dh, "subscription.keys.p256dh", 200);
   const auth = asString(k.auth, "subscription.keys.auth", 200);
   try {
-    if (fromBase64Url(p256dh).length !== 65) throw new Error("p256dh");
+    const pub = fromBase64Url(p256dh);
+    if (pub.length !== 65 || pub[0] !== 0x04) throw new Error("p256dh");
+    createPublicKey({
+      key: {
+        kty: "EC",
+        crv: "P-256",
+        x: pub.subarray(1, 33).toString("base64url"),
+        y: pub.subarray(33, 65).toString("base64url")
+      },
+      format: "jwk"
+    });
     if (fromBase64Url(auth).length !== 16) throw new Error("auth");
   } catch {
-    throw new ReminderValidationError("push 订阅密钥无效（需要 65 字节 p256dh 与 16 字节 auth）");
+    throw new ReminderValidationError("push 订阅密钥无效（需要 65 字节 P-256 p256dh 与 16 字节 auth）");
   }
   return { endpoint, keys: { p256dh, auth } };
 }
@@ -118,10 +132,14 @@ export function validateReminderInput(value: unknown, options: { clientId?: stri
   const kind = raw.kind === "alight" ? "alight" : raw.kind === "board" ? "board" : null;
   if (!kind) throw new ReminderValidationError("kind 必须是 board 或 alight");
   const subscription = validateSubscription(raw.subscription);
-  const ttlRaw = raw.ttlMinutes === undefined ? DEFAULT_TTL_MINUTES : Number(raw.ttlMinutes);
-  const ttlMinutes = Number.isFinite(ttlRaw)
-    ? Math.min(MAX_TTL_MINUTES, Math.max(1, Math.round(ttlRaw)))
-    : DEFAULT_TTL_MINUTES;
+  const ttlMissing = raw.ttlMinutes === undefined || raw.ttlMinutes === null || raw.ttlMinutes === "" || raw.ttlMinutes === false;
+  const ttlRaw = ttlMissing ? DEFAULT_TTL_MINUTES : Number(raw.ttlMinutes);
+  const ttlMinutes = ttlMissing || !Number.isFinite(ttlRaw)
+    ? DEFAULT_TTL_MINUTES
+    : Math.min(MAX_TTL_MINUTES, Math.max(1, Math.round(ttlRaw)));
+  const stationOrder = asInt(raw.stationOrder, "stationOrder", 1, 999);
+  const advanceMin = kind === "alight" ? 1 : 0;
+  const advance = asInt(raw.advance, "advance", advanceMin, Math.min(20, stationOrder));
   return {
     clientId: options.clientId !== undefined ? asString(options.clientId, "clientId", 100) : asString(raw.clientId, "clientId", 100),
     subscription,
@@ -131,8 +149,8 @@ export function validateReminderInput(value: unknown, options: { clientId?: stri
     direction: asInt(raw.direction ?? 0, "direction", 0, 1),
     stationName: asString(raw.stationName, "stationName", 100),
     nextStationName: typeof raw.nextStationName === "string" ? raw.nextStationName.slice(0, 100) : "",
-    stationOrder: asInt(raw.stationOrder, "stationOrder", 1, 999),
-    advance: asInt(raw.advance, "advance", 0, 20),
+    stationOrder,
+    advance,
     kind,
     ttlMinutes
   };
@@ -141,6 +159,7 @@ export function validateReminderInput(value: unknown, options: { clientId?: stri
 export class ReminderStore {
   readonly filePath: string;
   readonly maxActiveTotal: number;
+  readonly maxTotalRecords: number;
   reminders: ReminderRecord[] = [];
   private writeChain: Promise<void> = Promise.resolve();
 
@@ -148,6 +167,8 @@ export class ReminderStore {
     this.filePath = filePath;
     const configured = options.maxActiveTotal ?? MAX_ACTIVE_TOTAL;
     this.maxActiveTotal = Number.isFinite(configured) && configured >= 1 ? Math.floor(configured) : MAX_ACTIVE_TOTAL;
+    const configuredTotal = options.maxTotalRecords ?? MAX_TOTAL_RECORDS;
+    this.maxTotalRecords = Number.isFinite(configuredTotal) && configuredTotal >= 1 ? Math.floor(configuredTotal) : MAX_TOTAL_RECORDS;
   }
 
   async load(): Promise<void> {
@@ -197,6 +218,7 @@ export class ReminderStore {
       (r) =>
         r.clientId === input.clientId &&
         r.status === "active" &&
+        r.cityId === input.cityId &&
         r.lineId === input.lineId &&
         r.direction === (input.direction ?? 0) &&
         r.stationOrder === input.stationOrder &&
@@ -222,6 +244,24 @@ export class ReminderStore {
     const activeTotal = this.reminders.reduce((count, r) => count + (r.status === "active" ? 1 : 0), 0);
     if (activeTotal >= this.maxActiveTotal) {
       throw new ReminderValidationError("服务当前提醒数量已达上限，请稍后再试");
+    }
+    // 同一设备的非 active 记录也设上限；全服务总量超限时优先淘汰最旧的已结束记录。
+    const ownInactive = this.reminders
+      .filter((r) => r.clientId === input.clientId && r.status !== "active")
+      .sort((a, b) => a.createdAt - b.createdAt);
+    while (ownInactive.length >= MAX_RECORDS_PER_CLIENT) {
+      const victim = ownInactive.shift();
+      if (!victim) break;
+      const idx = this.reminders.indexOf(victim);
+      if (idx >= 0) this.reminders.splice(idx, 1);
+    }
+    while (this.reminders.length >= this.maxTotalRecords) {
+      const victim = this.reminders
+        .filter((r) => r.status !== "active")
+        .sort((a, b) => a.createdAt - b.createdAt)[0];
+      if (!victim) throw new ReminderValidationError("服务当前提醒数量已达上限，请稍后再试");
+      const idx = this.reminders.indexOf(victim);
+      if (idx >= 0) this.reminders.splice(idx, 1);
     }
     const record: ReminderRecord = {
       id: randomBytes(9).toString("hex"),
@@ -258,17 +298,19 @@ export class ReminderStore {
       .sort((a, b) => b.createdAt - a.createdAt);
   }
 
-  /** 浏览器推送订阅轮换后，更新该客户端所有提醒的订阅；返回更新数量。 */
-  updateSubscription(clientId: string, subscription: PushSubscriptionRecord, oldEndpoint?: string): number {
+  /** 浏览器推送订阅轮换后，只更新该客户端仍 active 且未过期的提醒；返回更新数量。 */
+  updateSubscription(
+    clientId: string,
+    subscription: PushSubscriptionRecord,
+    oldEndpoint?: string,
+    now: number = Date.now()
+  ): number {
     let updated = 0;
     for (const r of this.reminders) {
       if (r.clientId !== clientId) continue;
+      if (r.status !== "active" || r.expiresAt <= now) continue;
       if (oldEndpoint && r.subscription.endpoint !== oldEndpoint) continue;
       r.subscription = subscription;
-      if (r.status === "error") {
-        r.status = "active";
-        r.lastError = undefined;
-      }
       updated += 1;
     }
     return updated;
@@ -315,13 +357,21 @@ function reminderPageUrl(record: ReminderRecord): string {
   return `/#/line/${encodeURIComponent(record.lineId)}?${q.toString()}`;
 }
 
+function safeLogText(value: string, max = 120): string {
+  return value.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, max);
+}
+
 function evalTitle(record: ReminderRecord): string {
   const alight = record.kind === "alight";
   return record.lineName + (alight ? " 下车提醒" : " 到站提醒");
 }
 
+// 检查时间只用于界面展示；节流落盘，避免每个 15 秒轮询周期都重写整份提醒文件。
+const CHECK_STATE_SAVE_INTERVAL_MS = 60_000;
+
 export class ReminderEngine {
   private readonly deps: ReminderEngineDeps;
+  private readonly persistedCheckAt = new Map<string, number>();
   private timer: NodeJS.Timeout | undefined;
   private ticking = false;
 
@@ -331,7 +381,9 @@ export class ReminderEngine {
 
   start(intervalMs = 15_000): void {
     if (this.timer) return;
-    this.timer = setInterval(() => void this.tick(), intervalMs);
+    this.timer = setInterval(() => {
+      void this.tick().catch((err) => this.log(`提醒轮询异常：${err instanceof Error ? err.message : String(err)}`));
+    }, intervalMs);
     this.timer.unref?.();
   }
 
@@ -346,6 +398,7 @@ export class ReminderEngine {
     this.ticking = true;
     const now = (this.deps.now ?? Date.now)();
     let dirty = this.deps.store.prune(now);
+    let saved = false;
     try {
       const active = this.deps.store.reminders.filter((r) => r.status === "active");
       for (const record of active) {
@@ -353,65 +406,110 @@ export class ReminderEngine {
         dirty = dirty || changed;
       }
     } finally {
-      if (dirty) await this.deps.store.save().catch((err) => this.log(`保存提醒失败：${String(err)}`));
+      if (dirty) {
+        try {
+          await this.deps.store.save();
+          saved = true;
+        } catch (err) {
+          this.log(`保存提醒失败：${String(err)}`);
+        }
+      }
+      if (saved) {
+        for (const record of this.deps.store.reminders) {
+          if (record.lastCheckedAt !== undefined) {
+            this.persistedCheckAt.set(record.id, record.lastCheckedAt);
+          }
+        }
+        const alive = new Set(this.deps.store.reminders.map((r) => r.id));
+        for (const id of this.persistedCheckAt.keys()) {
+          if (!alive.has(id)) this.persistedCheckAt.delete(id);
+        }
+      }
       this.ticking = false;
     }
   }
 
   private async processOne(record: ReminderRecord, now: number): Promise<boolean> {
+    const nowFn = this.deps.now ?? Date.now;
+    const current = this.deps.store.reminders.find((r) => r.id === record.id);
+    if (!current || current.status !== "active" || current.expiresAt <= nowFn()) return false;
     let dirty = false;
-    record.lastCheckedAt = now;
-    dirty = true;
+    const lastPersisted = this.persistedCheckAt.get(current.id) ?? current.lastCheckedAt ?? 0;
+    current.lastCheckedAt = now;
+    // 首次检查立即落盘，之后最多每 60 秒持久化一次检查时间；界面读取的是内存值。
+    if (now - lastPersisted >= CHECK_STATE_SAVE_INTERVAL_MS) dirty = true;
     const retryMs = this.deps.retryMs ?? 60_000;
-    if (record.lastAttemptAt !== undefined && now - record.lastAttemptAt < retryMs) {
+    if (current.lastAttemptAt !== undefined && now - current.lastAttemptAt < retryMs) {
       return dirty;
     }
     let buses: BusInfo[];
     try {
-      buses = await this.deps.check(record);
+      buses = await this.deps.check(current);
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      if (record.lastError !== message) {
-        record.lastError = message;
+      const detail = err instanceof Error ? err.message : String(err);
+      const message = "线路实时数据检查失败";
+      if (current.lastError !== message) {
+        current.lastError = message;
         dirty = true;
       }
+      this.log(`提醒检查失败：${current.id} ${detail.replace(/[\r\n]+/g, " ").slice(0, 200)}`);
+      return dirty;
+    }
+    // 检查期间记录可能已被删除、过期或由其他路径改状态，重新按 id 确认。
+    if (!this.deps.store.reminders.includes(current) || current.status !== "active" || current.expiresAt <= nowFn()) {
       return dirty;
     }
     const evaluation = evaluateReminder(buses, {
-      lineName: record.lineName,
-      stationName: record.stationName,
-      stationOrder: record.stationOrder,
-      advance: record.advance,
-      kind: record.kind
+      lineName: current.lineName,
+      stationName: current.stationName,
+      stationOrder: current.stationOrder,
+      advance: current.advance,
+      kind: current.kind
     });
     if (!evaluation.fire) {
-      if (record.lastError) {
-        record.lastError = undefined;
+      if (current.lastError) {
+        current.lastError = undefined;
         dirty = true;
       }
       return dirty;
     }
 
-    record.lastAttemptAt = now;
+    current.lastAttemptAt = now;
     const message: PushMessage = {
-      title: evaluation.title ?? evalTitle(record),
+      title: evaluation.title ?? evalTitle(current),
       body: evaluation.body ?? "",
-      url: reminderPageUrl(record),
-      tag: `chelaile-reminder-${record.id}`
+      url: reminderPageUrl(current),
+      tag: `chelaile-reminder-${current.id}`
     };
-    const result = await this.deps.send(record.subscription, message);
+    let result: PushSendResult;
+    try {
+      result = await this.deps.send(current.subscription, message);
+    } catch (err) {
+      result = { ok: false, status: 0, error: err instanceof Error ? err.message : String(err) };
+    }
+    // 发送期间记录可能被用户删除或已过期；不允许把已删除/过期记录重新写回 active/fired。
+    const after = this.deps.store.reminders.find((r) => r.id === current.id);
+    if (!after || after !== current) return true;
+    if (after.status !== "active") return true;
+    if (after.expiresAt <= nowFn()) {
+      after.status = "expired";
+      after.lastError = "提醒已过期";
+      return true;
+    }
     if (result.ok) {
-      record.status = "fired";
-      record.firedAt = now;
-      record.lastError = undefined;
-      this.log(`提醒已触发：${record.id} ${record.lineName} ${record.stationName}`);
+      after.status = "fired";
+      after.firedAt = nowFn();
+      after.lastError = undefined;
+      this.log(`提醒已触发：${after.id} ${safeLogText(after.lineName)} ${safeLogText(after.stationName)}`);
     } else if (result.gone) {
-      record.status = "expired";
-      record.lastError = `订阅已失效：${result.error ?? result.status}`;
-      this.log(`推送订阅已失效，停止提醒：${record.id}`);
+      after.status = "expired";
+      after.lastError = "订阅已失效";
+      this.log(`推送订阅已失效，停止提醒：${after.id}`);
     } else {
-      record.lastError = result.error ?? `推送失败（${result.status}）`;
-      this.log(`推送失败（稍后重试）：${record.id} ${record.lastError}`);
+      after.lastError = "推送服务请求失败，稍后重试";
+      this.log(
+        `推送失败（稍后重试）：${after.id} status=${result.status} ${(result.error ?? "").replace(/[\r\n]+/g, " ").slice(0, 200)}`
+      );
     }
     return true;
   }
@@ -438,6 +536,7 @@ export async function loadOrCreateVapid(
   }
   try {
     const parsed = JSON.parse(await readFile(filePath, "utf8")) as Record<string, unknown>;
+    await chmod(filePath, 0o600).catch(() => undefined);
     const pub = typeof parsed.publicKey === "string" ? parsed.publicKey : "";
     const priv = typeof parsed.privateKey === "string" ? parsed.privateKey : "";
     if (pub && priv) {
@@ -452,11 +551,26 @@ export async function loadOrCreateVapid(
   const keys = { ...generated, subject };
   validateVapidPair(keys);
   await mkdir(dirname(filePath), { recursive: true });
-  await writeFile(filePath, JSON.stringify({ ...keys, subject }, null, 2), { encoding: "utf8", mode: 0o600 });
+  try {
+    await writeFile(filePath, JSON.stringify({ ...keys, subject }, null, 2), { encoding: "utf8", mode: 0o600, flag: "wx" });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    const parsed = JSON.parse(await readFile(filePath, "utf8")) as Record<string, unknown>;
+    await chmod(filePath, 0o600).catch(() => undefined);
+    const pub = typeof parsed.publicKey === "string" ? parsed.publicKey : "";
+    const priv = typeof parsed.privateKey === "string" ? parsed.privateKey : "";
+    if (!pub || !priv) throw new Error("VAPID 密钥文件已存在但内容无效");
+    const existing = { publicKey: pub, privateKey: priv, subject };
+    validateVapidPair(existing);
+    return existing;
+  }
   return keys;
 }
 
-function validateVapidPair(keys: VapidKeys): void {
-  if (fromBase64Url(keys.publicKey).length !== 65) throw new Error("VAPID 公钥必须是 65 字节未压缩 P-256 公钥");
-  if (fromBase64Url(keys.privateKey).length !== 32) throw new Error("VAPID 私钥必须是 32 字节");
+export function validateVapidPair(keys: VapidKeys): void {
+  try {
+    validateVapidKeys(keys);
+  } catch (err) {
+    throw new Error(`VAPID 密钥无效：${err instanceof Error ? err.message : String(err)}`);
+  }
 }

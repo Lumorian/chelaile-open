@@ -1,4 +1,4 @@
-import { ChelaileClient, type City } from "../../protocol/src/index.ts";
+import { ChelaileClient, type City, type GeoPoint } from "../../protocol/src/index.ts";
 import { TtlCache } from "./cache.ts";
 
 /** 各链路的缓存时长：实时类 15s，静态类 30min~6h。 */
@@ -96,20 +96,22 @@ export interface LineDetailParams {
   nextStationName: string;
   lineNo?: string;
   targetOrder: string;
+  geo?: GeoPoint;
 }
 
 export async function lineDetail(ctx: RequestContext, cityId: string, p: LineDetailParams) {
-  // 缓存 key 必须包含城市与方向：同一 lineId 的上下行、不同城市可能复用编号。
-  const key = [
-    "detail",
+  // 缓存 key 用 JSON 编码，避免自由文本里出现冒号造成不同请求撞 key；
+  // 同时包含城市、方向与经纬度，不同用户/上下行数据互不复用。
+  const key = "detail:" + JSON.stringify([
     cityId,
-    p.direction,
+    String(p.direction),
     p.lineId,
-    p.targetOrder,
+    String(p.targetOrder),
     p.lineName,
     p.stationName,
     p.nextStationName,
-    p.lineNo ?? ""
-  ].join(":");
+    p.lineNo ?? "",
+    p.geo ? [Number(p.geo.lat.toFixed(4)), Number(p.geo.lng.toFixed(4))] : null
+  ]);
   return wrap(ctx, key, TTL.detail, () => ctx.client.getLineDetail({ ...p, cityId }));
 }

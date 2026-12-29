@@ -6,6 +6,7 @@ import {
   reminderRuleText,
   reminderStatusText
 } from "../push.ts";
+import { reminderOptionsForOrder, type ReminderOption } from "../lib/reminderOptions.ts";
 
 interface ReminderSheetProps {
   open: boolean;
@@ -17,19 +18,11 @@ interface ReminderSheetProps {
   station: { sn: string; order: number; nextSn: string } | null;
 }
 
-const OPTIONS = [
-  { key: "board-0", kind: "board", advance: 0, label: "车辆到站时提醒我", sub: "上车提醒 · 车辆到达该站时通知" },
-  { key: "board-1", kind: "board", advance: 1, label: "提前 1 站提醒", sub: "上车提醒 · 还有 1 站到达时通知" },
-  { key: "alight-1", kind: "alight", advance: 1, label: "我要在这站下车", sub: "下车提醒 · 还有 1 站时通知" },
-  { key: "alight-2", kind: "alight", advance: 2, label: "提前 2 站提醒下车", sub: "下车提醒 · 还有 2 站时通知" },
-  { key: "alight-3", kind: "alight", advance: 3, label: "提前 3 站提醒下车", sub: "下车提醒 · 还有 3 站时通知" }
-] as const;
-
 export function ReminderSheet({ open, onClose, lineId, lineName, cityId, direction = 0, station }: ReminderSheetProps) {
   const { reminders, createReminder, cancelReminder, showToast, refreshReminders } = useStore();
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [cancelingId, setCancelingId] = useState<string | null>(null);
-  const [result, setResult] = useState<{ mode: "push" | "local"; message: string } | null>(null);
+  const [result, setResult] = useState<{ mode: "push" | "local" | "error"; message: string } | null>(null);
 
   useEffect(() => {
     if (open) {
@@ -41,11 +34,16 @@ export function ReminderSheet({ open, onClose, lineId, lineName, cityId, directi
   if (!open || !station) return null;
 
   const env = getPushEnvironment();
+  const availableOptions = reminderOptionsForOrder(station.order);
   const related = reminders.filter(
-    (r) => r.lineId === lineId && r.direction === direction && r.stationOrder === station.order
+    (r) =>
+      r.cityId === cityId &&
+      r.lineId === lineId &&
+      r.direction === direction &&
+      r.stationOrder === station.order
   );
 
-  const handleCreate = async (option: (typeof OPTIONS)[number]) => {
+  const handleCreate = async (option: ReminderOption) => {
     if (busyKey) return;
     setBusyKey(option.key);
     setResult(null);
@@ -66,7 +64,7 @@ export function ReminderSheet({ open, onClose, lineId, lineName, cityId, directi
     } catch (err) {
       const message = err instanceof Error ? err.message : "设置提醒失败";
       showToast(message);
-      setResult({ mode: "local", message });
+      setResult({ mode: "error", message });
     } finally {
       setBusyKey(null);
     }
@@ -96,9 +94,13 @@ export function ReminderSheet({ open, onClose, lineId, lineName, cityId, directi
         </div>
 
         <div className="sheet-body">
-          {env.supported ? (
+          {env.supported && env.permission !== "denied" ? (
             <div className="sheet-note">
               后台推送已可用：服务端每 15 秒检查一次车辆位置，应用退到后台也会通知。
+            </div>
+          ) : env.supported && env.permission === "denied" ? (
+            <div className="sheet-note">
+              通知权限已被拒绝：设置提醒时会改用本地提醒（仅应用前台有效），请到浏览器或系统设置中允许通知后重试。
             </div>
           ) : (
             <div className="sheet-note">
@@ -110,7 +112,7 @@ export function ReminderSheet({ open, onClose, lineId, lineName, cityId, directi
           {result ? <div className={"sheet-result " + result.mode}>{result.message}</div> : null}
 
           <div className="reminder-options">
-            {OPTIONS.map((option) => (
+            {availableOptions.map((option) => (
               <button
                 key={option.key}
                 className="reminder-option"

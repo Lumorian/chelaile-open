@@ -33,7 +33,8 @@ export interface ReminderEvaluation {
  */
 export function evaluateReminder(buses: readonly BusInfo[], rule: ReminderRule): ReminderEvaluation {
   if (!Number.isFinite(rule.stationOrder) || rule.stationOrder <= 0) return { fire: false };
-  const advance = Math.max(0, Math.trunc(rule.advance));
+  const advanceRaw = Number(rule.advance);
+  const advance = Number.isFinite(advanceRaw) ? Math.max(0, Math.trunc(advanceRaw)) : 0;
   let closest: BusInfo | undefined;
   for (const bus of buses) {
     const order = typeof bus.order === "number" ? bus.order : Number(bus.order);
@@ -44,10 +45,14 @@ export function evaluateReminder(buses: readonly BusInfo[], rule: ReminderRule):
   const left = rule.stationOrder - Number(closest.order);
   if (left > advance) return { fire: false };
 
-  const rawDistance = Number(
-    (closest as Record<string, unknown>).distanceToSc ?? closest.distance ?? Number.NaN
-  );
-  const distanceMeters = Number.isFinite(rawDistance) && rawDistance >= 0 ? rawDistance : undefined;
+  const rawToSc = Number((closest as Record<string, unknown>).distanceToSc);
+  const rawDistance = Number(closest.distance);
+  const distanceMeters =
+    Number.isFinite(rawToSc) && rawToSc > 0
+      ? rawToSc
+      : Number.isFinite(rawDistance) && rawDistance >= 0
+        ? rawDistance
+        : undefined;
   const alight = rule.kind === "alight";
   const lineName = rule.lineName || "线路";
   const title = lineName + (alight ? " 下车提醒" : " 到站提醒");

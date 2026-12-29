@@ -6,7 +6,18 @@
  * - 提醒规则与状态的文案
  */
 import { api, ensureClientAuth, type ClientAuth, type PushSubscriptionPayload, type ServerReminderPayload } from "./api.ts";
+import { kvSet } from "./pwaDb.ts";
 import type { ReminderKind } from "../../../packages/protocol/src/index.ts";
+
+/** 环境/权限类的推送不可用；与网络、服务端请求失败区分开，后者不应降级为本地提醒。 */
+export class PushFallbackError extends Error {
+  readonly code: "unsupported" | "permission";
+  constructor(message: string, code: "unsupported" | "permission") {
+    super(message);
+    this.name = "PushFallbackError";
+    this.code = code;
+  }
+}
 
 export interface PushEnvironment {
   isIOS: boolean;
@@ -54,45 +65,12 @@ export function getPushEnvironment(): PushEnvironment {
   return { isIOS, isStandalone, isSecure, hasSW, hasPush, hasNotification, permission, supported: reason === null, reason };
 }
 
-const PWA_DB_NAME = "chelaile-pwa";
-const PWA_DB_VERSION = 1;
-const PWA_STORE = "kv";
-
-function openPwaDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    if (typeof indexedDB === "undefined") {
-      reject(new Error("IndexedDB 不可用"));
-      return;
-    }
-    const request = indexedDB.open(PWA_DB_NAME, PWA_DB_VERSION);
-    request.onupgradeneeded = () => {
-      const db = request.result;
-      if (!db.objectStoreNames.contains(PWA_STORE)) db.createObjectStore(PWA_STORE);
-    };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error ?? new Error("IndexedDB 打开失败"));
-  });
-}
-
 /**
  * 把客户端 token 与 VAPID 公钥写入 IndexedDB，供 Service Worker 在页面未打开时
  * 响应 pushsubscriptionchange、自行重新订阅并通知服务端更新端点。
  */
 export async function saveSwContext(auth: ClientAuth, vapidPublicKey: string): Promise<void> {
-  const db = await openPwaDb();
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(PWA_STORE, "readwrite");
-      const store = tx.objectStore(PWA_STORE);
-      store.put({ clientId: auth.clientId, token: auth.token }, "clientAuth");
-      store.put(vapidPublicKey, "vapidPublicKey");
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error("写入 Service Worker 上下文失败"));
-      tx.onabort = () => reject(tx.error ?? new Error("写入 Service Worker 上下文中止"));
-    });
-  } finally {
-    db.close();
-  }
+  await Promise.all([kvSet("clientAuth", auth), kvSet("vapidPublicKey", vapidPublicKey)]);
 }
 
 let swRegisterPromise: Promise<ServiceWorkerRegistration | null> | null = null;
@@ -122,6 +100,8 @@ export function registerServiceWorker(): Promise<ServiceWorkerRegistration | nul
     })
     .catch((err) => {
       console.warn("Service Worker 注册失败", err);
+      // 失败不永久缓存，下次用户操作仍可重试注册。
+      swRegisterPromise = null;
       return null;
     });
   return swRegisterPromise;
@@ -158,14 +138,18 @@ function subscriptionToPayload(subscription: PushSubscription): PushSubscription
  */
 export async function ensurePushSubscription(): Promise<PushSubscriptionPayload> {
   const env = getPushEnvironment();
-  if (!env.supported) throw new Error(env.reason ?? "当前环境不支持 Web Push");
+  if (!env.supported) throw new PushFallbackError(env.reason ?? "当前环境不支持 Web Push", "unsupported");
   if (Notification.permission !== "granted") {
     const permission = await Notification.requestPermission();
     if (permission !== "granted") {
-      throw new Error(permission === "denied" ? "通知权限被拒绝，请在浏览器/系统设置中开启" : "未授予通知权限");
+      throw new PushFallbackError(
+        permission === "denied" ? "通知权限被拒绝，请在浏览器/系统设置中开启" : "未授予通知权限",
+        "permission"
+      );
     }
   }
-  await registerServiceWorker();
+  const registered = await registerServiceWorker();
+  if (!registered) throw new Error("Service Worker 注册失败，请确认使用 HTTPS 且浏览器未禁用存储");
   const reg = await navigator.serviceWorker.ready;
   const { publicKey } = await api.pushVapidPublicKey();
   // SW 无页面上下文时也需要 token 与 VAPID 公钥来恢复订阅。
@@ -203,6 +187,8 @@ export async function ensurePushSubscription(): Promise<PushSubscriptionPayload>
 export async function enablePushAndTest(): Promise<{ ok: boolean; message: string }> {
   try {
     const subscription = await ensurePushSubscription();
+    // VAPID 轮换或重新订阅后，把现有服务端提醒迁移到当前 endpoint，再做测试推送。
+    await api.refreshSubscription({ subscription });
     await api.pushTest(subscription);
     return { ok: true, message: "测试通知已发送，请留意系统通知栏" };
   } catch (err) {

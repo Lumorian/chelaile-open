@@ -17,10 +17,11 @@ export function SearchView() {
   }, []);
 
   useEffect(() => {
-    if (!city) return;
     const kw = keyword.trim();
-    if (!kw) {
+    if (!city || !kw) {
       setResults([]);
+      setError(null);
+      setLoading(false);
       return;
     }
     let alive = true;

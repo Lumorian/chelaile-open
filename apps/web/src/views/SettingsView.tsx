@@ -134,10 +134,10 @@ export function SettingsView() {
         </button>
         <button
           className="line-row"
+          disabled={locating}
           onClick={async () => {
             const name = await locate();
             if (name) showToast("已定位到 " + name);
-            else if (locating) showToast("正在定位…");
           }}
         >
           <span className="line-body">
@@ -254,9 +254,18 @@ export function SettingsView() {
             className="chip active"
             style={{ width: "100%", padding: "10px 16px", fontSize: 14 }}
             onClick={() => {
-              const nextLat = Number(lat);
-              const nextLng = Number(lng);
-              if (!Number.isFinite(nextLat) || !Number.isFinite(nextLng) || Math.abs(nextLat) > 90 || Math.abs(nextLng) > 180) {
+              const latText = lat.trim();
+              const lngText = lng.trim();
+              const nextLat = latText === "" ? NaN : Number(latText);
+              const nextLng = lngText === "" ? NaN : Number(lngText);
+              if (
+                !latText ||
+                !lngText ||
+                !Number.isFinite(nextLat) ||
+                !Number.isFinite(nextLng) ||
+                Math.abs(nextLat) > 90 ||
+                Math.abs(nextLng) > 180
+              ) {
                 showToast("坐标格式不正确");
                 return;
               }

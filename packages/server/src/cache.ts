@@ -32,7 +32,8 @@ export class TtlCache {
   }
 
   set<T>(key: string, value: T, ttlMs: number): void {
-    if (this.store.size >= this.maxEntries) {
+    if (this.store.has(key)) this.store.delete(key);
+    else if (this.store.size >= this.maxEntries) {
       const oldest = this.store.keys().next().value;
       if (oldest !== undefined) this.store.delete(oldest);
     }

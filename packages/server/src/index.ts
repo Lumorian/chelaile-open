@@ -26,11 +26,20 @@ const client = new ChelaileClient({
 
 const cache = new TtlCache(800);
 const store = new ReminderStore(join(DATA_DIR, "reminders.json"), {
-  maxActiveTotal: Number(process.env.CHELAILE_MAX_ACTIVE_TOTAL ?? 200)
+  maxActiveTotal: Number(process.env.CHELAILE_MAX_ACTIVE_TOTAL ?? 200),
+  maxTotalRecords: Number(process.env.CHELAILE_MAX_TOTAL_REMINDERS ?? 2000)
 });
 await store.load();
 const vapid = await loadOrCreateVapid(join(DATA_DIR, "vapid.json"));
 const authSecret = await loadOrCreateAuthSecret(join(DATA_DIR, "auth-secret"));
+
+const allowedOrigins = (process.env.CHELAILE_ALLOWED_ORIGINS ?? "")
+  .split(",")
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+const ttlDays = Number(process.env.CHELAILE_TOKEN_TTL_DAYS ?? 30);
+const tokenTtlSeconds =
+  Number.isFinite(ttlDays) && ttlDays >= 1 ? Math.floor(ttlDays * 24 * 3600) : 30 * 24 * 3600;
 
 const app = createApp({
   store,
@@ -41,7 +50,9 @@ const app = createApp({
   webDist: WEB_DIST,
   logger: (message) => console.log(message),
   logEnabled: LOG_ENABLED,
-  trustProxy: process.env.CHELAILE_TRUST_PROXY === "1"
+  trustProxy: process.env.CHELAILE_TRUST_PROXY === "1",
+  allowedOrigins,
+  tokenTtlSeconds
 });
 
 const engine = new ReminderEngine({
@@ -58,14 +69,18 @@ const engine = new ReminderEngine({
     return result.data.buses ?? [];
   },
   send: (subscription, message) => sendPush(subscription, message, vapid),
-  log: (message) => console.log(message)
+  log: (message) => {
+    if (LOG_ENABLED) console.log(message);
+  }
 });
 
 app.server.listen(PORT, HOST, () => {
   console.log(`车来了开放版服务已启动: http://${HOST}:${PORT}`);
-  console.log(`上游接口: ${client.baseUrl} / ${client.apiBaseUrl}`);
-  if (!existsSync(WEB_DIST)) console.log("（未找到 apps/web/dist，仅提供 /api）");
-  if (LOG_ENABLED) console.log(`数据目录: ${DATA_DIR}（提醒、VAPID 与签名密钥保存在本地，切勿提交）`);
+  if (LOG_ENABLED) {
+    console.log(`上游接口: ${client.baseUrl} / ${client.apiBaseUrl}`);
+    if (!existsSync(WEB_DIST)) console.log("（未找到 apps/web/dist，仅提供 /api）");
+    console.log(`数据目录: ${DATA_DIR}（提醒、VAPID 与签名密钥保存在本地，切勿提交）`);
+  }
 });
 
 const reminderInterval = Number(process.env.CHELAILE_REMINDER_INTERVAL_MS ?? 15_000);

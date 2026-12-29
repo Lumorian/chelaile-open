@@ -46,7 +46,9 @@ export function LineView({ page }: { page: LinePage }) {
         stationName: target.sn,
         nextStationName: next.sn,
         targetOrder: target.order,
-        cityId
+        cityId,
+        lat: geo.lat,
+        lng: geo.lng
       })
       .then((data) => {
         if (!alive) return;
@@ -58,7 +60,7 @@ export function LineView({ page }: { page: LinePage }) {
     return () => {
       alive = false;
     };
-  }, [route, targetIndex, page.lineId, page.lineName, cityId, tick]);
+  }, [route, targetIndex, page.lineId, page.lineName, cityId, geo.lat, geo.lng, tick]);
 
   // 15 秒轮询（页面可见时才刷）
   useEffect(() => {
@@ -79,7 +81,13 @@ export function LineView({ page }: { page: LinePage }) {
   const displayLineName = page.lineName || String(info?.name ?? route?.line?.name ?? "线路");
   const remindedOrders = new Set(
     reminders
-      .filter((r) => r.lineId === page.lineId && r.direction === 0 && r.status === "active")
+      .filter(
+        (r) =>
+          r.cityId === cityId &&
+          r.lineId === page.lineId &&
+          r.direction === 0 &&
+          r.status === "active"
+      )
       .map((r) => r.stationOrder)
   );
   const openReminder = (station: { sn: string; order: number }, nextSn: string) => {

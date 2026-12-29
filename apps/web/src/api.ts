@@ -14,6 +14,7 @@ import {
   type NearStationsData,
   type StationDetailData
 } from "../../../packages/protocol/src/index.ts";
+import { kvDelete, kvSet } from "./pwaDb.ts";
 
 export interface Envelope<T> {
   ok: boolean;
@@ -32,8 +33,9 @@ export class ApiClientError extends Error {
   }
 }
 
-const BASE = (import.meta.env.VITE_API_BASE as string | undefined) ?? "";
+const BASE = (import.meta.env?.VITE_API_BASE as string | undefined) ?? "";
 const AUTH_KEY = "chelaile.clientAuth";
+const DEFAULT_TIMEOUT_MS = 15_000;
 
 export interface ClientAuth {
   clientId: string;
@@ -44,6 +46,11 @@ let cachedAuth: ClientAuth | null = null;
 let authLoaded = false;
 let registerPromise: Promise<ClientAuth> | null = null;
 
+/** 将凭证同步到 SW 使用的 IndexedDB；失败只影响无页面订阅恢复，不阻塞请求。 */
+function syncAuthToIdb(auth: ClientAuth): void {
+  void kvSet("clientAuth", auth).catch(() => undefined);
+}
+
 function loadClientAuth(): ClientAuth | null {
   if (authLoaded) return cachedAuth;
   authLoaded = true;
@@ -53,6 +60,8 @@ function loadClientAuth(): ClientAuth | null {
     const parsed = JSON.parse(raw) as Partial<ClientAuth> | null;
     if (parsed && typeof parsed.clientId === "string" && typeof parsed.token === "string" && parsed.clientId && parsed.token) {
       cachedAuth = { clientId: parsed.clientId, token: parsed.token };
+      // 修复 localStorage 与 IndexedDB 可能不一致的旧状态。
+      syncAuthToIdb(cachedAuth);
     }
   } catch {
     // 损坏或不可用
@@ -68,10 +77,13 @@ function saveClientAuth(auth: ClientAuth): void {
   } catch {
     // 隐私模式忽略持久化，仍保留内存 token
   }
+  syncAuthToIdb(auth);
 }
 
-/** 清除本地客户端凭证（下次请求会重新注册）。 */
-export function clearClientAuth(): void {
+/** 清除本地客户端凭证（下次请求会重新注册），同时清掉 SW 的副本。 */
+export function clearClientAuth(expectedToken?: string): void {
+  // 仅当当前凭证仍是失败请求使用的那个时才清理，避免并发 401 互相覆盖新 token。
+  if (expectedToken !== undefined && cachedAuth && cachedAuth.token !== expectedToken) return;
   cachedAuth = null;
   authLoaded = true;
   try {
@@ -79,6 +91,7 @@ export function clearClientAuth(): void {
   } catch {
     // ignore
   }
+  void kvDelete("clientAuth").catch(() => undefined);
 }
 
 export function getClientAuth(): ClientAuth | null {
@@ -88,6 +101,7 @@ export function getClientAuth(): ClientAuth | null {
 interface RequestOptions {
   auth?: boolean;
   retried?: boolean;
+  timeoutMs?: number;
 }
 
 async function registerClient(): Promise<ClientAuth> {
@@ -125,7 +139,7 @@ export function isDemoEnabled(): boolean {
 
 const later = <T>(value: T): Promise<T> => new Promise((resolve) => window.setTimeout(() => resolve(value), 180));
 
-async function request<T>(
+export async function request<T>(
   method: "GET" | "POST" | "DELETE",
   path: string,
   params: Record<string, string | number | undefined> = {},
@@ -141,26 +155,39 @@ async function request<T>(
   const headers: Record<string, string> = { Accept: "application/json" };
   if (payload !== undefined) headers["Content-Type"] = "application/json";
   if (auth) headers.Authorization = `Bearer ${auth.token}`;
-  const res = await fetch(url, {
-    method,
-    headers,
-    body: payload !== undefined ? JSON.stringify(payload) : undefined
-  });
-  const text = await res.text();
+
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  let res: Response;
+  let text: string;
+  try {
+    res = await fetch(url, {
+      method,
+      headers,
+      body: payload !== undefined ? JSON.stringify(payload) : undefined,
+      signal: controller.signal
+    });
+    // 超时定时器要覆盖响应体读取，避免服务端响应头很快但 body 长时间不结束时无限等待。
+    text = await res.text();
+  } catch (err) {
+    if (controller.signal.aborted) throw new ApiClientError("请求超时，请检查网络后重试", 408);
+    throw new ApiClientError(err instanceof Error ? "网络请求失败：" + err.message : "网络请求失败", 0);
+  } finally {
+    window.clearTimeout(timeout);
+  }
+
+  // 服务端签名密钥轮换或本地凭证过期：只清理本次失败所用的 token，然后重新注册一次。
+  // 并发 401 时其他请求若已刷新出新 token，expectedToken 不匹配就不会误删。
+  if (options.auth && res.status === 401 && !options.retried) {
+    clearClientAuth(auth?.token);
+    return request<T>(method, path, params, payload, { auth: true, retried: true, timeoutMs: options.timeoutMs });
+  }
+
   let body: Envelope<T>;
   try {
     body = JSON.parse(text) as Envelope<T>;
   } catch {
-    if (options.auth && res.status === 401 && !options.retried) {
-      clearClientAuth();
-      return request<T>(method, path, params, payload, { auth: true, retried: true });
-    }
     throw new ApiClientError("服务返回了非 JSON 内容（" + res.status + "）", res.status);
-  }
-  // 服务端签名密钥轮换或本地凭证损坏：重新注册一次并重试。
-  if (options.auth && res.status === 401 && !options.retried) {
-    clearClientAuth();
-    return request<T>(method, path, params, payload, { auth: true, retried: true });
   }
   if (!res.ok || body.ok === false) throw new ApiClientError(body.error ?? "请求失败", res.status);
   return body.data;
@@ -231,7 +258,7 @@ export interface CreateReminderPayload {
 }
 
 export const api = {
-  health: () => get<{ status: string; upstream: string; time: string }>("/api/health"),
+  health: () => get<{ status: string; time: string; pushConfigured?: boolean }>("/api/health"),
 
   cities: () => (demoEnabled ? later(demoCities) : get<City[]>("/api/cities")),
 
@@ -270,6 +297,8 @@ export const api = {
     lineNo?: string;
     targetOrder: number | string;
     cityId: string;
+    lat?: number;
+    lng?: number;
   }) =>
     demoEnabled
       ? later(demoLineDetail(p.lineId, Number(p.targetOrder)))
