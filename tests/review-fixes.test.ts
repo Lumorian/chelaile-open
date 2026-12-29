@@ -1696,3 +1696,141 @@ for (const failure of [false, true]) {
     assert.equal(record.status, "fired");
   });
 }
+
+test("跨轮查询：B 阻塞 36 秒时，A 在 15 秒到站只触发一次，B 无重叠", async () => {
+  const start = Date.now();
+  let elapsed = 0, sends = 0;
+  const store = new ReminderStore("unused");
+  store.save = async () => {};
+  const fast = store.add(makeInput({ lineId: "A" }), start);
+  store.add(makeInput({ lineId: "B" }), start);
+  const held = Promise.withResolvers<void>();
+  const checks: string[] = [];
+  const engine = new ReminderEngine({
+    store, now: () => start + elapsed * 1000,
+    check: async (r) => {
+      checks.push(r.lineId + elapsed);
+      if (r.lineId === "B") { await held.promise; return []; }
+      return elapsed >= 12 && elapsed < 34 ? [{ order: 5 }] : [];
+    },
+    send: async () => { sends++; return { ok: true, status: 201 }; }
+  });
+  const first = engine.tick();
+  try {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    for (elapsed of [15, 30]) await engine.tick();
+    assert.deepEqual(checks, ["A0", "B0", "A15"]);
+    assert.equal(fast.status, "fired");
+    assert.equal(sends, 1);
+  } finally {
+    elapsed = 36;
+    held.resolve();
+    await first;
+  }
+});
+
+test("入队后重设规则不能沿用其他客户端在重设前发出的同线路查询", async () => {
+  const store = new ReminderStore("unused");
+  store.save = async () => {};
+  for (let i = 0; i < 8; i++) store.add(makeInput({ lineId: String(i) }));
+  const input = makeInput({ clientId: "other", lineId: "0" });
+  const last = store.add(input);
+  const held = Promise.withResolvers<void>();
+  let checks = 0, sends = 0;
+  const engine = new ReminderEngine({
+    store,
+    check: async (r) => {
+      if (r.lineId === "0") checks++;
+      await held.promise;
+      return r.lineId === "0" ? [{ order: 5 }] : [];
+    },
+    send: async () => { sends++; return { ok: true, status: 201 }; }
+  });
+  const first = engine.tick();
+  store.add(input);
+  held.resolve();
+  await first;
+  assert.equal(checks, 1);
+  assert.equal(sends, 1);
+  assert.equal(last.status, "active");
+  assert.equal(last.lastCheckedAt, undefined);
+  await engine.tick();
+  assert.equal(checks, 2);
+  assert.equal(sends, 2);
+  assert.equal(last.status, "fired");
+});
+
+test("跨轮共享 8 个名额，排队中通过持久化重设的规则不使用旧快照", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "chelaile-queued-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new ReminderStore(join(dir, "reminders.json"));
+  for (let i = 0; i < 8; i++) store.add(makeInput({ lineId: String(i) }));
+  const queued = makeInput({ lineId: "queued" });
+  const original = store.add(queued);
+  const held = Promise.withResolvers<void>();
+  const checks: string[] = [];
+  let sends = 0;
+  const engine = new ReminderEngine({
+    store,
+    check: async (r) => {
+      checks.push(r.lineId);
+      await held.promise;
+      return r.lineId === "queued" ? [{ order: 5 }] : [];
+    },
+    send: async () => { sends++; return { ok: true, status: 201 }; }
+  });
+  const first = engine.tick();
+  const current = await store.commit((draft) => draft.add({ ...queued, ttlMinutes: 90 }));
+  assert.equal(current.id, original.id);
+  await store.commit((draft) => draft.add(makeInput({ lineId: "new" })));
+  const second = engine.tick();
+  assert.equal(checks.length, 8);
+  held.resolve();
+  await Promise.all([first, second]);
+  assert.equal(sends, 0);
+  assert.equal(current.lastCheckedAt, undefined);
+  assert.equal(checks.filter((line) => line === "new").length, 1);
+  await engine.tick();
+  assert.equal(sends, 1);
+  assert.equal(current.status, "fired");
+});
+
+test("HTTP 写入草稿时读取和轮询只看到已提交记录，同时完成的推送不会被覆盖", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "chelaile-commit-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new ReminderStore(join(dir, "reminders.json"));
+  const first = store.add(makeInput());
+  const sending = Promise.withResolvers<void>();
+  const sent = Promise.withResolvers<void>();
+  const checks: string[] = [];
+  const engine = new ReminderEngine({
+    store,
+    check: async (r) => { checks.push(r.lineId); return [{ order: 5 }]; },
+    send: async () => {
+      sending.resolve();
+      await sent.promise;
+      return { ok: true, status: 201 };
+    }
+  });
+  const firstRound = engine.tick();
+  await sending.promise;
+  const staged = Promise.withResolvers<void>();
+  const adding = store.commit((draft) => {
+    const record = draft.add(makeInput({ lineId: "second" }));
+    staged.resolve();
+    return record;
+  });
+  await staged.promise;
+  assert.deepEqual(store.listForClient(first.clientId), [first]);
+  const secondRound = engine.tick();
+  sent.resolve();
+  const third = store.commit((draft) => draft.add(makeInput({ lineId: "third" })));
+  await Promise.all([firstRound, secondRound, adding, third]);
+  assert.deepEqual(checks, [first.lineId]);
+  assert.equal(store.reminders[0], first);
+  assert.equal(first.status, "fired");
+  await store.load();
+  assert.deepEqual(store.reminders.map((r) => [r.lineId, r.status]), [
+    [first.lineId, "fired"], ["second", "active"], ["third", "active"]
+  ]);
+});

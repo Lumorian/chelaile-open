@@ -283,8 +283,9 @@ async function handleApi(
     const body = raw as Record<string, unknown>;
     const subscription = validateSubscription(body.subscription);
     const oldEndpoint = typeof body.oldEndpoint === "string" && body.oldEndpoint ? body.oldEndpoint.slice(0, 2048) : undefined;
-    const updated = deps.store.updateSubscription(clientId, subscription, oldEndpoint, deps.now());
-    if (updated > 0) await deps.store.save();
+    const updated = await deps.store.commit((draft) =>
+      draft.updateSubscription(clientId, subscription, oldEndpoint, deps.now())
+    );
     return { status: 200, body: { ok: true, data: { updated } } };
   }
 
@@ -302,8 +303,7 @@ async function handleApi(
       if (!clientId) return unauthorized();
       const raw = await readJsonBody(req);
       const input = validateReminderInput(raw, { clientId });
-      const record = deps.store.add(input, deps.now());
-      await deps.store.save();
+      const record = await deps.store.commit((draft) => draft.add(input, deps.now()));
       return { status: 201, body: { ok: true, data: { reminder: publicReminder(record) } } };
     }
     return methodNotAllowed();
@@ -316,10 +316,10 @@ async function handleApi(
     const clientId = token ? verifyClientToken(token, deps.authSecret, deps.now()) : null;
     if (!clientId) return unauthorized();
     const id = safeDecode(reminderPath[1]);
-    if (!deps.store.remove(id, clientId)) {
+    const removed = await deps.store.commit((draft) => draft.remove(id, clientId));
+    if (!removed) {
       return { status: 404, body: { ok: false, error: "提醒不存在" } };
     }
-    await deps.store.save();
     return { status: 200, body: { ok: true, data: { removed: true } } };
   }
 

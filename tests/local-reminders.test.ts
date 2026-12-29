@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createServerReminderList } from "../apps/web/src/lib/serverReminderList.ts";
 import { createLocalReminderStore } from "../apps/web/src/lib/localReminderStore.ts";
-import { dismissAlert, firstAlert, pollLocalReminders, splitLocalReminders, startAlertTimer } from "../apps/web/src/lib/localReminders.ts";
+import { createLocalPollQueue, dismissAlert, firstAlert, pollLocalReminders, splitLocalReminders, startAlertTimer } from "../apps/web/src/lib/localReminders.ts";
 import type { WebReminder, ReminderAlert } from "../apps/web/src/store.tsx";
 
 function local(lineId: string): WebReminder {
@@ -249,4 +250,68 @@ test("前台并发：慢线路不阻塞其他到站通知，批量查询有并�
     held.resolve();
     await poll;
   }
+});
+
+test("前台跨轮：慢查询只占一个名额，同参数合并，其余线路仍能在窗口内触发", async () => {
+  const state = monitor([local("A"), local("B"), { ...local("B"), id: "another", advance: 1 }]);
+  const queue = createLocalPollQueue();
+  const held = Promise.withResolvers<void>();
+  const checks: string[] = [];
+  let elapsed = 0;
+  const poll = () => pollLocalReminders({
+    ...state.options,
+    query: async (r) => {
+      checks.push(r.lineId + elapsed);
+      if (r.lineId === "B" && elapsed === 15) await held.promise;
+      return r.lineId === "A" && elapsed >= 25 && elapsed < 37 ? [{ order: 8 }] : [];
+    }
+  }, queue);
+  await poll();
+  elapsed = 15;
+  const slow = poll();
+  try {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    elapsed = 30;
+    await poll();
+    assert.deepEqual(checks, ["A0", "B0", "A15", "B15", "A30"]);
+    assert.deepEqual(state.notifications, ["local-A"]);
+    assert.equal(state.queue.length, 1);
+  } finally {
+    held.resolve();
+    await slow;
+  }
+  elapsed = 45;
+  await poll();
+  assert.equal(checks.at(-1), "B45");
+  assert.deepEqual(state.notifications, ["local-A"]);
+});
+
+test("后台提醒列表：迟到的响应不能覆盖创建、取消、更新的列表或模式切换", async () => {
+  const record: WebReminder = { ...local("A"), mode: "push", id: "server-A" };
+  let rows: WebReminder[] = [];
+  const list = createServerReminderList((edit) => { rows = edit(rows); });
+  const delay = () => {
+    const response = Promise.withResolvers<WebReminder[]>();
+    const pending = list.refresh(() => response.promise);
+    return async (snapshot: WebReminder[]) => { response.resolve(snapshot); await pending; };
+  };
+  const opening = delay();
+  list.upsert(record);
+  await opening([]);
+  assert.deepEqual(rows, [record]);
+
+  const beforeCancel = delay();
+  list.remove(record.id);
+  await beforeCancel([record]);
+  assert.deepEqual(rows, []);
+
+  const stale = delay();
+  await list.refresh(async () => [record]);
+  await stale([]);
+  assert.deepEqual(rows, [record]);
+
+  const beforeDemo = delay();
+  list.clear();
+  await beforeDemo([record]);
+  assert.deepEqual(rows, []);
 });

@@ -1,3 +1,4 @@
+import { PollQueue } from "../../../../packages/protocol/src/pollQueue.ts";
 import { evaluateReminder, type BusInfo } from "../../../../packages/protocol/src/index.ts";
 import { reminderUrlFor } from "../push.ts";
 import type { ReminderAlert, WebReminder } from "../store.tsx";
@@ -55,15 +56,15 @@ interface PollOptions {
   notify?: (alert: ReminderAlert, active: () => boolean) => Promise<void>;
 }
 
-const LOCAL_POLL_CONCURRENCY = 4;
+export function createLocalPollQueue() {
+  return new PollQueue(4);
+}
 
-export async function pollLocalReminders({ current, change, query, notify }: PollOptions) {
-  const records = current();
-  let cursor = 0;
-  const worker = async () => {
-    while (cursor < records.length) await check(records[cursor++]);
-  };
-  async function check(record: WebReminder) {
+export async function pollLocalReminders(
+  { current, change, query, notify }: PollOptions,
+  queue = createLocalPollQueue()
+) {
+  async function check(record: WebReminder, lookup: () => Promise<BusInfo[]>) {
     // 旧版记录没有版本号，首次重设时会取得新版本。检查时间和错误不参与比较。
     const matches = (r: WebReminder) =>
       r.id === record.id && r.ruleVersion === record.ruleVersion && r.createdAt === record.createdAt &&
@@ -83,7 +84,7 @@ export async function pollLocalReminders({ current, change, query, notify }: Pol
       return;
     }
     try {
-      const buses = await query(record);
+      const buses = await lookup();
       const evaluation = evaluateReminder(buses, record);
       const now = Date.now();
       if (!evaluation.fire) {
@@ -107,7 +108,13 @@ export async function pollLocalReminders({ current, change, query, notify }: Pol
       });
     }
   }
-  await Promise.all(Array.from({ length: Math.min(LOCAL_POLL_CONCURRENCY, records.length) }, worker));
+  await queue.run(current().filter((r) => r.status === "active" && r.mode === "local"),
+    (r) => JSON.stringify([r.cityId, r.lineId, r.lineName, r.direction, r.stationName, r.nextStationName, r.stationOrder]),
+    async (group) => {
+      let result: Promise<BusInfo[]> | undefined;
+      await Promise.all(group.map((r) => check(r, () => result ??= query(r))));
+    }
+  );
 }
 
 export async function notifyLocal({ id, title, body, url }: ReminderAlert, active: () => boolean) {

@@ -4,12 +4,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createECDH, randomBytes } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rename, rm, rmdir } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type { ChelaileClient } from "../packages/protocol/src/index.ts";
 import { createApp } from "../packages/server/src/app.ts";
-import { ReminderStore } from "../packages/server/src/reminders.ts";
+import { ReminderEngine, ReminderStore } from "../packages/server/src/reminders.ts";
 import { generateVapidKeys, toBase64Url } from "../packages/server/src/webpush.ts";
 import type { PushSendResult } from "../packages/server/src/webpush.ts";
 
@@ -398,5 +398,78 @@ for (const sameEndpoint of [false, true]) {
     assert.deepEqual(ctx.store.reminders[0].subscription, latest);
     const bad = await post("/api/push/refresh-subscription", { subscription: { ...old, version: -1 } });
     assert.equal(bad.status, 400);
+  });
+}
+
+for (const existing of [true, false]) {
+  test(`迟到的新规则使用最新订阅，轮换时${existing ? "已有其他规则" : "尚无提醒"}且中途重启`, async (t) => {
+    const ctx = await startApp({});
+    t.after(ctx.close);
+    const { token } = await register(ctx.base);
+    const post = (path: string, body: unknown) => fetch(ctx.base + path, {
+      method: "POST", headers: { Authorization: "Bearer " + token }, body: JSON.stringify(body)
+    });
+    const old = { ...makeSubscription("old"), version: 11 };
+    const latest = { ...makeSubscription("new"), version: 12 };
+    const create = (lineId: string) => post("/api/reminders", makePayload({ lineId, subscription: old }));
+    if (existing) assert.equal((await create("1")).status, 201);
+    const refresh = await post("/api/push/refresh-subscription", { subscription: latest, oldEndpoint: old.endpoint });
+    assert.equal(refresh.status, 200);
+    assert.equal((await refresh.json()).data.updated, existing ? 1 : 0);
+    await ctx.store.load();
+    assert.equal((await create("2")).status, 201);
+    await ctx.store.load();
+    assert.deepEqual(ctx.store.reminders.map((r) => r.subscription), existing ? [latest, latest] : [latest]);
+    await new ReminderEngine({
+      store: ctx.store, check: async () => [{ order: 5 }],
+      send: async (sub) => sub.endpoint === latest.endpoint
+        ? { ok: true, status: 201 } : { ok: false, status: 410, gone: true }
+    }).tick();
+    assert.ok(ctx.store.reminders.every((r) => r.status === "fired"));
+  });
+}
+
+for (const action of ["创建", "删除", "重设", "轮换"]) {
+  test(`HTTP ${action}写盘失败不改变已提交状态，重启后可以重试`, async (t) => {
+    const ctx = await startApp({});
+    t.after(ctx.close);
+    const { token } = await register(ctx.base);
+    const headers = { Authorization: "Bearer " + token };
+    const post = (body: unknown, path = "/api/reminders") =>
+      fetch(ctx.base + path, { method: "POST", headers, body: JSON.stringify(body) });
+    const payload = makePayload({ subscription: { ...makeSubscription("old"), version: 1 } });
+    if (action !== "创建") assert.equal((await post(payload)).status, 201);
+    const before = structuredClone(ctx.store.reminders);
+    const change = () => {
+      if (action === "删除") return fetch(ctx.base + "/api/reminders/" + before[0].id, { method: "DELETE", headers });
+      if (action === "轮换") return post({ subscription: { ...makeSubscription("new"), version: 2 } }, "/api/push/refresh-subscription");
+      return post({ ...payload, stationName: "新站名" });
+    };
+    // 允许写入临时文件，只让最后一步原子替换失败。
+    const file = ctx.store.filePath;
+    if (before.length) await rename(file, file + ".backup");
+    await mkdir(file);
+    assert.equal((await change()).status, 500);
+    await rmdir(file);
+    if (before.length) await rename(file + ".backup", file);
+    const list = await fetch(ctx.base + "/api/reminders", { headers });
+    assert.equal((await list.json()).data.reminders.length, before.length);
+    assert.deepEqual(ctx.store.reminders, before);
+    let sends = 0;
+    if (action === "创建") {
+      await new ReminderEngine({
+        store: ctx.store, check: async () => [{ order: 5 }],
+        send: async () => { sends++; return { ok: true, status: 201 }; }
+      }).tick();
+      assert.equal(sends, 0);
+    }
+    const restored = new ReminderStore(file);
+    await restored.load();
+    assert.deepEqual(restored.reminders, before);
+    assert.equal((await change()).status, ["删除", "轮换"].includes(action) ? 200 : 201);
+    await ctx.store.load();
+    if (action === "删除") assert.equal(ctx.store.reminders.length, 0);
+    else if (action === "轮换") assert.equal(ctx.store.reminders[0].subscription.version, 2);
+    else assert.equal(ctx.store.reminders[0].stationName, "新站名");
   });
 }

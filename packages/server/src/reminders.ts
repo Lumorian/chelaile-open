@@ -5,9 +5,10 @@
  * 手机后台被 iOS 冻结 / 断网时，服务端依然会按规则检查并推送。
  */
 import { createPublicKey, randomBytes } from "node:crypto";
-import { chmod, mkdir, readFile, writeFile, rename } from "node:fs/promises";
+import { chmod, mkdir, readFile, writeFile, rename, unlink } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { BusInfo } from "@chelaile/protocol";
+import { PollQueue } from "../../protocol/src/pollQueue.ts";
 import { HttpError } from "../../protocol/src/http.ts";
 import { evaluateReminder } from "@chelaile/protocol";
 import type {
@@ -177,11 +178,19 @@ function canReplaceSubscription(current: PushSubscriptionRecord, next: PushSubsc
     current.keys.p256dh === next.keys.p256dh && current.keys.auth === next.keys.auth;
 }
 
+interface ClientSubscription {
+  subscription: PushSubscriptionRecord;
+  savedAt: number;
+}
+
+const SUBSCRIPTION_RETENTION_MS = 24 * 3600 * 1000;
+
 export class ReminderStore {
   readonly filePath: string;
   readonly maxActiveTotal: number;
   readonly maxTotalRecords: number;
   reminders: ReminderRecord[] = [];
+  private subscriptions = new Map<string, ClientSubscription>();
   private writeChain: Promise<void> = Promise.resolve();
   private queuedWrite?: Promise<void>;
 
@@ -196,12 +205,13 @@ export class ReminderStore {
   async load(): Promise<void> {
     try {
       const text = await readFile(this.filePath, "utf8");
-      const parsed = JSON.parse(text) as unknown;
-      const list =
-        parsed && typeof parsed === "object" && Array.isArray((parsed as { reminders?: unknown }).reminders)
-          ? ((parsed as { reminders: unknown[] }).reminders as ReminderRecord[])
-          : [];
+      const parsed = JSON.parse(text) as { reminders?: ReminderRecord[]; subscriptions?: Record<string, ClientSubscription> };
+      const list = Array.isArray(parsed?.reminders) ? parsed.reminders : [];
       const now = Date.now();
+      this.subscriptions = new Map(Object.entries(parsed?.subscriptions ?? {})
+        .filter(([, entry]) => entry?.savedAt > now - SUBSCRIPTION_RETENTION_MS &&
+          entry.subscription?.version !== undefined && typeof entry.subscription.endpoint === "string")
+        .slice(-this.maxTotalRecords));
       this.reminders = list.filter(
         (r) =>
           r &&
@@ -218,23 +228,104 @@ export class ReminderStore {
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
       this.reminders = [];
+      this.subscriptions.clear();
     }
   }
 
-  save(): Promise<void> {
-    // 同一批触发或投递结果共用一次写入。快照生成后再发生的变更排到下一次。
-    if (this.queuedWrite) return this.queuedWrite;
+  /** HTTP 写操作与轮询保存共用同一写队列。仅在原子替换成功后发布草稿。 */
+  async commit<T>(edit: (draft: ReminderStore) => T): Promise<T> {
+    let result!: T;
+    await this.save((draft) => {
+      result = edit(draft);
+      return result !== false; // 删除不存在的记录无需写盘
+    });
+    return result;
+  }
+
+  save(edit?: (draft: ReminderStore) => boolean): Promise<void> {
+    // 仅合并相邻的轮询保存，不能跨过 HTTP 写操作。
+    if (!edit && this.queuedWrite) return this.queuedWrite;
     const target = this.filePath;
     const next = this.writeChain.then(async () => {
-      this.queuedWrite = undefined;
-      const snapshot = JSON.stringify({ version: 1, reminders: this.reminders }, null, 2);
-      await mkdir(dirname(target), { recursive: true });
-      const tmp = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+      if (this.queuedWrite === next) this.queuedWrite = undefined;
+      const draft = edit ? new ReminderStore(target, this) : this;
+      const originals = this.reminders;
+      const subscriptions = this.subscriptions;
+      if (edit) {
+        draft.reminders = originals.map((r) => ({ ...r }));
+        draft.subscriptions = new Map(this.subscriptions);
+        if (!edit(draft)) return;
+      }
+      await draft.writeSnapshot();
+      if (edit) this.publish(draft, originals, subscriptions);
+    });
+    this.queuedWrite = edit ? undefined : next;
+    this.writeChain = next.catch(() => undefined);
+    return next;
+  }
+
+  private async writeSnapshot(): Promise<void> {
+    const target = this.filePath;
+    const snapshot = JSON.stringify({
+      version: 2, reminders: this.reminders, subscriptions: Object.fromEntries(this.subscriptions)
+    }, null, 2);
+    await mkdir(dirname(target), { recursive: true });
+    const tmp = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+    try {
       await writeFile(tmp, snapshot, { encoding: "utf8", mode: 0o600 });
       await rename(tmp, target);
+    } catch (err) {
+      await unlink(tmp).catch(() => undefined);
+      throw err;
+    }
+  }
+
+  private publish(
+    draft: ReminderStore,
+    originals: ReminderRecord[],
+    subscriptions: Map<string, ClientSubscription>
+  ): void {
+    // 写盘期间查询或投递可能完成。未重设的规则保留原对象和最新状态，
+    // HTTP 轮换只改订阅，不能把已触发记录回滚为 active。
+    const live = new Map(this.reminders.map((r) => [r.id, r]));
+    // prune 可能已清除过期历史，不能把它当作本次新增的记录恢复。
+    if (originals.length !== live.size) {
+      const pruned = new Set(originals.filter((r) => !live.has(r.id)).map((r) => r.id));
+      draft.reminders = draft.reminders.filter((r) => !pruned.has(r.id));
+    }
+    this.reminders = draft.reminders.map((r) => {
+      const current = live.get(r.id);
+      if (!current || current.ruleVersion !== r.ruleVersion) return r;
+      current.subscription = r.subscription;
+      return current;
     });
-    this.queuedWrite = next;
-    this.writeChain = next.catch(() => undefined);
+    if (subscriptions !== this.subscriptions) {
+      for (const [id, entry] of subscriptions) {
+        if (!this.subscriptions.has(id) && draft.subscriptions.get(id) === entry) draft.subscriptions.delete(id);
+      }
+    }
+    this.subscriptions = draft.subscriptions;
+  }
+
+  private latestSubscription(clientId: string, next: PushSubscriptionRecord, now: number) {
+    let current = this.subscriptions.get(clientId)?.subscription;
+    // 旧版文件只有规则里的订阅。首次写入时从同一客户端的记录恢复版本。
+    if (!current) {
+      for (const r of this.reminders) {
+        if (r.clientId === clientId && (r.subscription.version ?? 0) > (current?.version ?? 0)) {
+          current = r.subscription;
+        }
+      }
+    }
+    if (current && !canReplaceSubscription(current, next)) return current;
+    if (next.version !== undefined) {
+      this.subscriptions.delete(clientId);
+      this.subscriptions.set(clientId, { subscription: next, savedAt: now });
+      if (this.subscriptions.size > this.maxTotalRecords) {
+        const oldest = this.subscriptions.keys().next().value;
+        if (oldest !== undefined) this.subscriptions.delete(oldest);
+      }
+    }
     return next;
   }
 
@@ -253,9 +344,7 @@ export class ReminderStore {
     );
     if (existing) {
       existing.ruleVersion = (existing.ruleVersion ?? 0) + 1;
-      if (canReplaceSubscription(existing.subscription, input.subscription)) {
-        existing.subscription = input.subscription;
-      }
+      existing.subscription = this.latestSubscription(input.clientId, input.subscription, now);
       existing.lineName = input.lineName;
       existing.cityId = input.cityId;
       existing.stationName = input.stationName;
@@ -296,7 +385,7 @@ export class ReminderStore {
     const record: ReminderRecord = {
       id: randomBytes(9).toString("hex"),
       clientId: input.clientId,
-      subscription: input.subscription,
+      subscription: this.latestSubscription(input.clientId, input.subscription, now),
       lineId: input.lineId,
       lineName: input.lineName,
       cityId: input.cityId,
@@ -335,6 +424,8 @@ export class ReminderStore {
     oldEndpoint?: string,
     now: number = Date.now()
   ): number {
+    // 即使没有匹配的提醒也要记住已确认版本，防止迟到的创建请求绑定旧端点。
+    if (this.latestSubscription(clientId, subscription, now) !== subscription) return 0;
     let updated = 0;
     for (const r of this.reminders) {
       if (r.clientId !== clientId) continue;
@@ -350,6 +441,14 @@ export class ReminderStore {
   /** 清理过期 24 小时以上的非 active 记录。返回是否有任何改动（含仅状态变化）。 */
   prune(now: number = Date.now()): boolean {
     let changed = false;
+    const subscriptions = this.subscriptions;
+    for (const [clientId, entry] of subscriptions) {
+      if (entry.savedAt <= now - SUBSCRIPTION_RETENTION_MS) {
+        if (this.subscriptions === subscriptions) this.subscriptions = new Map(subscriptions);
+        this.subscriptions.delete(clientId);
+        changed = true;
+      }
+    }
     const next: ReminderRecord[] = [];
     for (const r of this.reminders) {
       if (r.status === "active" && r.expiresAt <= now) {
@@ -420,7 +519,7 @@ export class ReminderEngine {
   private readonly deps: ReminderEngineDeps;
   private persistedCheckAt = new Map<string, number>();
   private timer: NodeJS.Timeout | undefined;
-  private polling = false;
+  private readonly queries = new PollQueue(POLL_CONCURRENCY);
   private saveFailed = false;
   private readonly rounds = new Set<Promise<void>>();
   private readonly scheduled = new Set<ReminderRecord>();
@@ -458,11 +557,11 @@ export class ReminderEngine {
     const pruned = this.deps.store.prune(now);
     const deliveries: Promise<void>[] = [];
     const active: ReminderRecord[] = [];
-    // 每次 tick 都先处理已触发事件，只有上游查询需要等待上一轮查询结束。
+    // 到期事件独立重试，其他查询只受各自的在途状态和全局并发上限约束。
     for (const record of this.deps.store.reminders) {
       if (record.status !== "active" || this.scheduled.has(record)) continue;
       if (!record.pendingDelivery) {
-        if (!this.polling) active.push(record);
+        active.push(record);
         continue;
       }
       const due = record.lastAttemptAt === undefined ||
@@ -478,40 +577,27 @@ export class ReminderEngine {
   }
 
   private async poll(active: ReminderRecord[], now: number, deliveries: Promise<void>[]): Promise<void> {
-    this.polling = true;
     let dirty = false;
-    try {
-      // 保留本轮已完成的查询，跨批次的相同请求也只访问一次上游。
-      const queries = new Map<string, Promise<BusInfo[]>>();
-      const check = (record: ReminderRecord) => {
-        const key = JSON.stringify([record.cityId, reminderDetailParams(record)]);
-        let query = queries.get(key);
-        if (!query) {
-          query = this.deps.check(record, now);
-          queries.set(key, query);
-        }
-        return query;
-      };
-      let cursor = 0;
-      const worker = async () => {
-        while (cursor < active.length) {
-          const record = active[cursor++];
+    const entries = active.map((record) => ({ record, version: record.ruleVersion }));
+    await this.queries.run(entries,
+      ({ record }) => JSON.stringify([record.cityId, reminderDetailParams(record)]),
+      async (group) => {
+        let query: Promise<BusInfo[]> | undefined;
+        await Promise.all(group.map(async ({ record, version }) => {
+          // 等待并发额度时也可能重设，同一查询组只处理入队时的版本。
+          if (record.ruleVersion !== version) return;
           try {
-            if (await this.checkOne(record, check)) dirty = true;
+            if (await this.checkOne(record, () => query ??= this.deps.check(record, now))) dirty = true;
             if (record.pendingDelivery && !this.scheduled.has(record)) {
               deliveries.push(this.scheduleDelivery(record));
             }
           } catch (err) {
             this.log(`提醒处理异常：${record.id} ${safeLogText(String(err))}`);
           }
-        }
-      };
-      await Promise.all(Array.from({ length: Math.min(POLL_CONCURRENCY, active.length) }, worker));
-      if (dirty) await this.save();
-    } finally {
-      // 查询完成即可开始下一轮。投递跨轮共享限额，同一记录只允许排队一次。
-      this.polling = false;
-    }
+        }));
+      }
+    );
+    if (dirty) await this.save();
   }
 
   private async save(): Promise<boolean> {
@@ -531,11 +617,10 @@ export class ReminderEngine {
     }
   }
 
-  private async checkOne(record: ReminderRecord, check: (record: ReminderRecord) => Promise<BusInfo[]>): Promise<boolean> {
+  private async checkOne(current: ReminderRecord, check: () => Promise<BusInfo[]>): Promise<boolean> {
     const nowFn = this.deps.now ?? Date.now;
     const now = nowFn();
-    const current = this.deps.store.reminders.find((r) => r.id === record.id);
-    if (!current || current.status !== "active" || current.expiresAt <= now) return false;
+    if (!this.deps.store.reminders.includes(current) || current.status !== "active" || current.expiresAt <= now) return false;
     let dirty = false;
     // 记录更新（add）会清空 lastCheckedAt 并重置 lastAttemptAt；此时必须忽略旧的
     // persistedCheckAt，让更新后的首次检查立即落盘，而不是等满一个节流周期。
@@ -552,7 +637,7 @@ export class ReminderEngine {
       current.expiresAt > nowFn() && this.deps.store.reminders.includes(current);
     let buses: BusInfo[];
     try {
-      buses = await check(current);
+      buses = await check();
     } catch (err) {
       if (!stillActive()) return false;
       const detail = err instanceof HttpError ? err.summary : err instanceof Error ? err.message : String(err);
