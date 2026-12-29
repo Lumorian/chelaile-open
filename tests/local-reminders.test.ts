@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { ApiClientError } from "../apps/web/src/api.ts";
-import { createServerReminderList } from "../apps/web/src/lib/serverReminderList.ts";
+import { createServerReminderList, ruleKey } from "../apps/web/src/lib/serverReminderList.ts";
 import { createLocalReminderStore } from "../apps/web/src/lib/localReminderStore.ts";
 import { createLocalPollQueue, dismissAlert, firstAlert, pollLocalReminders, splitLocalReminders, startAlertTimer } from "../apps/web/src/lib/localReminders.ts";
 import type { WebReminder, ReminderAlert } from "../apps/web/src/store.tsx";
@@ -503,4 +503,115 @@ test("撤销丢响应或换了客户端身份时保留待确认状态，原身�
   assert.deepEqual(open().current(), [source]);
   assert.equal(await list.cancel(source, assert.fail), true);
   assert.deepEqual(open().current(), []);
+});
+
+test("后台提醒列表：完整刷新以服务端规则版本为准，过时响应不覆盖新版本", async () => {
+  const record: WebReminder = { ...local("A"), mode: "push", id: "server-A", serverRuleVersion: 2 };
+  const list = createServerReminderList(() => {}, createLocalReminderStore());
+  await list.refresh(async () => ({
+    reminders: [record],
+    ruleVersions: { [ruleKey(record)]: 2 }
+  }));
+  // 过时的空列表刷新（版本已回收）在较新刷新之后返回，应被整体丢弃。
+  const gate = Promise.withResolvers<void>();
+  const stale = list.refresh(async () => {
+    await gate.promise;
+    return { reminders: [], ruleVersions: {} };
+  });
+  const newer: WebReminder = { ...record, serverRuleVersion: 3 };
+  await list.refresh(async () => ({
+    reminders: [newer],
+    ruleVersions: { [ruleKey(newer)]: 3 }
+  }));
+  gate.resolve();
+  await stale;
+  let version: number | undefined;
+  await list.create(newer, async () => ({ reminders: [], ruleVersions: {} }), (save) =>
+    save(async (_expectedId, _upgradeId, expectedRuleVersion) => {
+      version = expectedRuleVersion;
+      return newer;
+    }));
+  assert.equal(version, 3, "过时的完整刷新不能清除或覆盖较新的规则版本");
+
+  // 完整刷新返回空版本后，创建使用 0 而不是旧版本。
+  await list.refresh(async () => ({ reminders: [], ruleVersions: {} }));
+  await list.create(newer, async () => ({ reminders: [], ruleVersions: {} }), (save) =>
+    save(async (_expectedId, _upgradeId, expectedRuleVersion) => {
+      version = expectedRuleVersion;
+      return newer;
+    }));
+  assert.equal(version, 0, "完整刷新后应清除服务端已回收的旧版本");
+});
+
+test("后台提醒列表：确认期间发生新写入时，丢弃过时列表响应的规则版本", async (t) => {
+  const ticket = { clientId: "device", upgradeId: "upgrade" };
+  const localRow = { ...local("B"), pendingUpgrade: ticket };
+  const other: WebReminder = { ...local("A"), mode: "push", id: "server-A", serverRuleVersion: 1 };
+  const serverRow: WebReminder = { ...other, id: "server-B", upgradeId: ticket.upgradeId, advance: 1 };
+  const extra: WebReminder = { ...local("C"), mode: "push", id: "server-C", serverRuleVersion: 1 };
+  sharedTabs(t, [localRow]);
+  const original = createLocalReminderStore();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let block = false;
+  const slowLocal = {
+    ...original,
+    async change(...args: Parameters<typeof original.change>) {
+      if (block) {
+        block = false;
+        entered.resolve();
+        await release.promise;
+      }
+      return original.change(...args);
+    }
+  };
+  const list = createServerReminderList(() => {}, slowLocal);
+  await list.refresh(async () => ({ reminders: [other], ruleVersions: { [ruleKey(other)]: 1 } }));
+  block = true;
+  const stale = list.refresh(async () => ({
+    reminders: [serverRow, other],
+    ruleVersions: { [ruleKey(other)]: 99 }
+  }));
+  await entered.promise;
+  // 等待本地确认期间产生新写入（版本 1 的规则版本不应被过时响应改成 99）。
+  list.upsert(extra);
+  release.resolve();
+  await stale;
+  let version: number | undefined;
+  await list.create(other, async () => ({ reminders: [], ruleVersions: {} }), (save) =>
+    save(async (_expectedId, _upgradeId, expectedRuleVersion) => {
+      version = expectedRuleVersion;
+      return other;
+    }));
+  assert.equal(version, 1, "过时响应连版本一起丢弃");
+});
+
+test("后台提醒列表：点击后目标被替换或版本变更时终止重设并提示重新确认", async () => {
+  const old: WebReminder = { ...local("A"), mode: "push", id: "server-old", serverRuleVersion: 1 };
+  const replacement: WebReminder = { ...old, id: "server-new", serverRuleVersion: 2 };
+  const list = createServerReminderList(() => {}, createLocalReminderStore());
+  await list.refresh(async () => ({ reminders: [old], ruleVersions: { [ruleKey(old)]: 1 } }));
+
+  const gate = Promise.withResolvers<void>();
+  const opening = list.refresh(async () => {
+    await gate.promise;
+    return { reminders: [replacement], ruleVersions: { [ruleKey(old)]: 2 } };
+  });
+  const creating = list.create(old, async () => ({ reminders: [], ruleVersions: {} }), (save) => save(assert.fail));
+  gate.resolve();
+  await opening;
+  await assert.rejects(creating, /原提醒已取消或变更/);
+
+  const gate2 = Promise.withResolvers<void>();
+  const opening2 = list.refresh(async () => {
+    await gate2.promise;
+    return {
+      reminders: [{ ...replacement, serverRuleVersion: 3 }],
+      ruleVersions: { [ruleKey(old)]: 3 }
+    };
+  });
+  const creating2 = list.create(replacement, async () => ({ reminders: [], ruleVersions: {} }), (save) => save(assert.fail));
+  gate2.resolve();
+  await opening2;
+  await assert.rejects(creating2, /原提醒已取消或变更/);
 });

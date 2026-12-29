@@ -315,6 +315,16 @@ async function handleApi(
     };
   }
 
+  const claimPath = path.match(/^\/api\/reminder-upgrades\/([0-9a-f]{32})\/claim$/);
+  if (claimPath) {
+    if (method !== "POST") return methodNotAllowed();
+    const token = bearerToken(req);
+    const clientId = token ? verifyClientToken(token, deps.authSecret, deps.now()) : null;
+    if (!clientId) return unauthorized();
+    const server = await deps.store.claimUpgrade(claimPath[1], clientId);
+    return { status: 200, body: { ok: true, data: { server } } };
+  }
+
   if (path === "/api/reminders") {
     if (isGet) {
       const token = bearerToken(req);
@@ -460,6 +470,7 @@ function isKnownApiPath(path: string): boolean {
   return (
     /^\/api\/reminders\/[^/]+$/.test(path) ||
     /^\/api\/reminder-upgrades\/[0-9a-f]{32}$/.test(path) ||
+    /^\/api\/reminder-upgrades\/[0-9a-f]{32}\/claim$/.test(path) ||
     /^\/api\/line\/[^/]+\/(route|detail)$/.test(path) ||
     /^\/api\/station\/[^/]+$/.test(path)
   );

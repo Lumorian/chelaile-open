@@ -153,6 +153,10 @@ function subscriptionToPayload(subscription: PushSubscription): PushSubscription
   return { endpoint, keys: { p256dh, auth } };
 }
 
+function sameSubscriptionPayload(a: PushSubscriptionPayload, b: PushSubscriptionPayload): boolean {
+  return a.endpoint === b.endpoint && a.keys.p256dh === b.keys.p256dh && a.keys.auth === b.keys.auth;
+}
+
 const PENDING_REFRESH_KEY = "pendingPushRefresh";
 const LAST_SUBSCRIPTION_KEY = "lastPushSubscription";
 
@@ -252,6 +256,7 @@ export async function ensurePushSubscription(): Promise<PushSubscriptionPayload>
   }
   // 先取版本再读取订阅，避免旧快照在异步等待后拿到比新轮换更大的版本。
   const version = await nextPushVersion().catch(() => undefined);
+  const last = await kvGet<PushSubscriptionPayload>(LAST_SUBSCRIPTION_KEY).catch(() => undefined);
   let subscription = await reg.pushManager.getSubscription();
   let lostSubscription = false;
   if (subscription) {
@@ -270,7 +275,6 @@ export async function ensurePushSubscription(): Promise<PushSubscriptionPayload>
   if (!subscription) {
     if (lostSubscription && version) {
       // 浏览器订阅在页面打开期间丢失：退订事件不会到达页面，先保存旧端点/迁移任务再重订阅。
-      const last = await kvGet<PushSubscriptionPayload>(LAST_SUBSCRIPTION_KEY).catch(() => undefined);
       await stageReplacement(last?.endpoint, version);
     }
     subscription = await reg.pushManager.subscribe({
@@ -279,6 +283,11 @@ export async function ensurePushSubscription(): Promise<PushSubscriptionPayload>
     });
   }
   const payload = { ...subscriptionToPayload(subscription), version };
+  // 浏览器可能未派发 pushsubscriptionchange 就换到新订阅：覆盖缓存前按端点与两项密钥
+  // 发现变化并登记旧端点，让现有提醒也迁移到新订阅；同步失败时保留待同步任务。
+  if (version && last && !sameSubscriptionPayload(last, payload)) {
+    await stageReplacement(last.endpoint, version);
+  }
   await kvSet(LAST_SUBSCRIPTION_KEY, payload).catch(() => undefined);
   await syncReplacement(payload, reg);
   return payload;

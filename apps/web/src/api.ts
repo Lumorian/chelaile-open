@@ -375,6 +375,9 @@ export const api = {
   cancelUpgrade: (id: string) =>
     del<{ clientId: string; removedId?: string; ruleVersion?: number }>("/api/reminder-upgrades/" + encodeURIComponent(id), {}, { auth: true }),
 
+  claimUpgrade: (id: string) =>
+    post<{ server: boolean }>("/api/reminder-upgrades/" + encodeURIComponent(id) + "/claim", {}, { auth: true }),
+
   createReminder: (payload: CreateReminderPayload) =>
     post<{ reminder: ServerReminderPayload }>("/api/reminders", payload, { auth: true }),
 

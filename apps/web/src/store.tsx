@@ -638,19 +638,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           }, demoMode);
           return detail.buses ?? [];
         },
-        confirm: async (record) => {
-          if (!record.pendingUpgrade) return true;
-          try {
-            // 升级结果不明确时按升级 ID 核对服务端；成功提交的记录会移除本地副本。
-            await serverList.refresh(loadServerReminders);
-          } catch {
-            return true;
-          }
-          return localStore.current(mode).some((r) =>
-            r.id === record.id && r.ruleVersion === record.ruleVersion && r.createdAt === record.createdAt &&
-            r.mode === "local" && r.status === "active"
-          );
-        },
+        confirm: mode === "demo" ? undefined : (record) => serverList.confirmLocal(record, loadServerReminders),
         notify: demoMode ? undefined : notifyLocal
       }, queue);
     };

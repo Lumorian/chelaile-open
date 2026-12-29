@@ -29,7 +29,7 @@ function sameVersion(a: WebReminder, b: WebReminder) {
 export function createServerReminderList(
   publish: (list: WebReminder[]) => void,
   local: ReturnType<typeof createLocalReminderStore>,
-  upgrades: Pick<typeof api, "prepareUpgrade" | "cancelUpgrade"> = api
+  upgrades: Pick<typeof api, "prepareUpgrade" | "cancelUpgrade" | "claimUpgrade"> = api
 ) {
   let revision = 0;
   let generation = 0;
@@ -112,7 +112,6 @@ export function createServerReminderList(
 
   function commit(next: WebReminder[] | undefined) {
     revision++;
-    if (next) rememberList(next);
     records = next;
     publish(next ?? []);
   }
@@ -123,17 +122,21 @@ export function createServerReminderList(
     const pending = load().then(async (result) => {
       if (request !== revision) return;
       const list = Array.isArray(result) ? result : result.reminders;
-      if (!Array.isArray(result)) {
-        for (const [key, value] of Object.entries(result.ruleVersions ?? {})) {
-          if (typeof value === "number" && Number.isFinite(value)) {
-            ruleVersions[key] = Math.max(ruleVersions[key] ?? 0, value);
-          }
-        }
-      }
-      rememberList(list);
       const ids = new Set(list.flatMap((r) => r.upgradeId ? [r.upgradeId] : []));
       if (ids.size) await finish(ids);
-      if (request === revision) commit(list);
+      // 等待本地确认期间可能已有更新写入或刷新；过时响应连版本一起丢弃。
+      if (request !== revision) return;
+      if (Array.isArray(result)) {
+        rememberList(list);
+      } else {
+        // 完整列表刷新返回服务端权威规则版本：清除已被服务端回收的旧版本。
+        const next: Record<string, number> = {};
+        for (const [key, value] of Object.entries(result.ruleVersions ?? {})) {
+          if (typeof value === "number" && Number.isFinite(value)) next[key] = value;
+        }
+        ruleVersions = next;
+      }
+      commit(list);
     }).finally(() => {
       if (loading === pending) loading = undefined;
     });
@@ -179,12 +182,66 @@ export function createServerReminderList(
     commit((records ?? []).filter((r) => r.id !== id));
   }
 
+  // 同一规则的写队列可能正在准备升级（尚未写入待升级 ID）或提交中。
+  async function waitForRule(rule: CreateReminderInput | WebReminder) {
+    const key = reminderWriteKey(rule);
+    for (;;) {
+      const state = writes.get(key);
+      if (!state) return;
+      const tail = state.tail;
+      await tail;
+      if (writes.get(key)?.tail === tail) return;
+    }
+  }
+
+  function sameLocal(record: WebReminder, r: WebReminder) {
+    return r.id === record.id && r.ruleVersion === record.ruleVersion && r.createdAt === record.createdAt &&
+      r.mode === "local" && r.status === "active";
+  }
+
+  /** 前台投递前按升级 ID 在服务端裁决由哪一端投递，避免升级结果不确定时两端各通知一次。 */
+  async function confirmLocal(record: WebReminder, load: Load): Promise<boolean> {
+    if (!record.pendingUpgrade) await waitForRule(record);
+    let row = local.current("real").find((r) => sameLocal(record, r));
+    if (!row) return false;
+    const ticket = row.pendingUpgrade;
+    if (!ticket) return true;
+    try {
+      const { server } = await upgrades.claimUpgrade(ticket.upgradeId);
+      if (server) {
+        // 服务端已创建记录：刷新列表移除本地副本，由服务端投递。
+        try {
+          await refresh(load);
+        } catch {
+          // 创建流程的核对也会清理本地副本。
+        }
+        return false;
+      }
+    } catch {
+      // 无法确认升级结果时保留本地兜底。
+      return true;
+    }
+    // 服务端确认未创建并已作废授权：清除待升级标记，由本地投递。
+    await local.change("real", (list) => list.map((r) =>
+      sameLocal(record, r) && r.pendingUpgrade?.upgradeId === ticket.upgradeId
+        ? { ...r, pendingUpgrade: undefined }
+        : r
+    ));
+    row = local.current("real").find((r) => sameLocal(record, r));
+    return Boolean(row);
+  }
+
   return {
     refresh,
     upsert,
     remove,
+    waitForRule,
+    confirmLocal,
     create<T>(rule: CreateReminderInput, load: Load, run: (save: Save) => Promise<T>) {
       const source = local.current("real").find((r) => r.status === "active" && ruleKey(r) === ruleKey(rule));
+      // 点击时用户看到的目标。列表刷新后若该目标被删除或替换，终止本次重设而不是当作新建。
+      const clicked = records?.find((r) => r.status === "active" && ruleKey(r) === ruleKey(rule));
+      const clickedVersion = clicked ? ruleVersions[ruleKey(rule)] ?? 0 : undefined;
       return write(rule, async (state, current) => {
         if (!current()) return;
         return run(async (post) => {
@@ -194,12 +251,21 @@ export function createServerReminderList(
           if (!current()) return;
           if (!records) throw new Error("提醒列表尚未同步，请重试");
           const existing = records.find((r) => r.status === "active" && ruleKey(r) === ruleKey(rule));
+          if (clicked) {
+            if (!existing || existing.id !== clicked.id || (ruleVersions[ruleKey(rule)] ?? 0) !== clickedVersion) {
+              throw new Error("原提醒已取消或变更，请刷新后重新确认");
+            }
+          }
           const ticket = source && await prepare(source);
           if (!current() || (source && !ticket)) return;
           if (source && ticket) state.upgrade = { ...source, pendingUpgrade: ticket };
           let record: WebReminder;
           try {
-            record = await post(existing?.id, ticket?.upgradeId, ruleVersions[ruleKey(rule)] ?? 0);
+            record = await post(
+              existing?.id,
+              ticket?.upgradeId,
+              clicked ? (clickedVersion ?? 0) : (ruleVersions[ruleKey(rule)] ?? 0)
+            );
           } catch (err) {
             // 网络错误可能发生在提交之后，保留 ID 供重试和取消。409 才证明本次操作不再有效。
             if (ticket && err instanceof ApiClientError && err.status === 409) {

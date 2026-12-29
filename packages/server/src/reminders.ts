@@ -462,6 +462,27 @@ export class ReminderStore {
     return result;
   }
 
+  /**
+   * 前台投递前按升级 ID 裁决由哪一端投递：服务端已创建则保留记录并返回 true；
+   * 否则作废未使用的升级授权并返回 false，让前台按本地提醒兜底。
+   */
+  async claimUpgrade(id: string, clientId: string): Promise<boolean> {
+    let server = false;
+    await this.save((draft) => {
+      if (draft.reminders.some((r) => r.clientId === clientId && r.upgradeId === id)) {
+        server = true;
+        return false;
+      }
+      // 与创建共用写队列：排队的创建完成后仍无记录，才作废授权，迟到提交只能得到 409。
+      if (draft.upgrades.get(id)?.clientId === clientId) {
+        this.upgrades.delete(id);
+        draft.upgrades.delete(id);
+      }
+      return false;
+    });
+    return server;
+  }
+
   add(input: ReminderInput, now: number = Date.now()): ReminderRecord {
     // 同一设备对同一线路同一站同一规则的重复创建视为"更新"，避免重复推送。
     const existing = this.reminders.find(
@@ -608,20 +629,6 @@ export class ReminderStore {
   /** 清理过期 24 小时以上的非 active 记录。返回是否有任何改动（含仅状态变化）。 */
   prune(now: number = Date.now()): boolean {
     let changed = false;
-    for (const [key, entry] of this.ruleVersions) {
-      if (entry.updatedAt <= now - SUBSCRIPTION_RETENTION_MS) {
-        this.ruleVersions.delete(key);
-        changed = true;
-      }
-    }
-    const subscriptions = this.subscriptions;
-    for (const [clientId, entry] of subscriptions) {
-      if (entry.savedAt <= now - SUBSCRIPTION_RETENTION_MS) {
-        if (this.subscriptions === subscriptions) this.subscriptions = new Map(subscriptions);
-        this.subscriptions.delete(clientId);
-        changed = true;
-      }
-    }
     const next: ReminderRecord[] = [];
     for (const r of this.reminders) {
       if (r.status === "active" && r.expiresAt <= now) {
@@ -638,6 +645,31 @@ export class ReminderStore {
     }
     if (next.length !== this.reminders.length) changed = true;
     this.reminders = next;
+    // 仍有记录（含已触发/过期的历史行）引用该规则时保留对应版本，
+    // 否则页面从历史行读回版本后重建会被服务端按 0 校验而永久 409。
+    const referenced = new Set<string>();
+    for (const r of this.reminders) referenced.add(this.ruleStateKey(r.clientId, r));
+    for (const [key, entry] of this.ruleVersions) {
+      if (referenced.has(key)) {
+        if (entry.updatedAt <= now - SUBSCRIPTION_RETENTION_MS) {
+          entry.updatedAt = now;
+          changed = true;
+        }
+        continue;
+      }
+      if (entry.updatedAt <= now - SUBSCRIPTION_RETENTION_MS) {
+        this.ruleVersions.delete(key);
+        changed = true;
+      }
+    }
+    const subscriptions = this.subscriptions;
+    for (const [clientId, entry] of subscriptions) {
+      if (entry.savedAt <= now - SUBSCRIPTION_RETENTION_MS) {
+        if (this.subscriptions === subscriptions) this.subscriptions = new Map(subscriptions);
+        this.subscriptions.delete(clientId);
+        changed = true;
+      }
+    }
     return changed;
   }
 }

@@ -54,6 +54,7 @@ async function startApp(options: {
   store?: ReminderStore;
   webDist?: string;
   client?: ChelaileClient;
+  now?: () => number;
 }) {
   const dir = await mkdtemp(join(tmpdir(), "chelaile-http-"));
   const store = options.store ?? new ReminderStore(join(dir, "reminders.json"));
@@ -67,7 +68,8 @@ async function startApp(options: {
     logger: options.logger ?? (() => {}),
     logEnabled: true,
     rateLimits: options.rateLimits as never,
-    sendPush: options.sendPush as never
+    sendPush: options.sendPush as never,
+    now: options.now
   });
   await new Promise<void>((resolve) => app.server.listen(0, "127.0.0.1", resolve));
   const address = app.server.address();
@@ -684,6 +686,11 @@ function upgradeApi(base: string, token: string) {
       const res = await fetch(url + "/" + id, { method: "DELETE", headers });
       assert.equal(res.status, 200);
       return (await res.json()).data;
+    },
+    async claimUpgrade(id: string): Promise<{ server: boolean }> {
+      const res = await fetch(url + "/" + id + "/claim", { method: "POST", headers });
+      assert.equal(res.status, 200);
+      return (await res.json()).data;
     }
   };
 }
@@ -1106,4 +1113,485 @@ test("HTTP 本地升级：201 丢失后立即核对移除本地副本，前台�
     send: async () => { sends++; return { ok: true, status: 201 }; }
   }).tick();
   assert.equal(sends, 1);
+});
+
+test("HTTP 规则版本：有历史行时保留对应版本，次日同一时间可重建同一提醒", async (t) => {
+  let now = Date.now();
+  const ctx = await startApp({ now: () => now });
+  t.after(ctx.close);
+  const { token } = await register(ctx.base);
+  const headers = { Authorization: "Bearer " + token };
+  const url = ctx.base + "/api/reminders";
+  const payload = makePayload({ ttlMinutes: 90 });
+  const post = (extra: Record<string, unknown>) => fetch(url, {
+    method: "POST", headers, body: JSON.stringify({ ...payload, ...extra })
+  });
+  const list = async () => (await (await fetch(url, { headers })).json()).data as {
+    reminders: WebReminder[];
+    ruleVersions: Record<string, number>;
+  };
+  const createdRes = await post({ expectedRuleVersion: 0 });
+  assert.equal(createdRes.status, 201);
+  const created = (await createdRes.json()).data.reminder as WebReminder;
+  assert.equal(created.ruleVersion, 1);
+
+  // 模拟到站，提醒变为 fired。
+  await new ReminderEngine({
+    store: ctx.store,
+    now: () => now,
+    check: async () => [{ order: 5 }],
+    send: async () => ({ ok: true, status: 201 })
+  }).tick();
+  assert.equal(ctx.store.reminders[0]?.status, "fired");
+
+  // 24 小时后再运行一次引擎：规则版本原本被清理，但历史行仍在 24 小时保留期内。
+  now += 24 * 3600 * 1000 + 60_000;
+  await new ReminderEngine({
+    store: ctx.store,
+    now: () => now,
+    check: async () => [],
+    send: async () => ({ ok: true, status: 201 })
+  }).tick();
+  const data = await list();
+  assert.equal(data.reminders.length, 1, "历史行仍在保留期内");
+  assert.equal(data.reminders[0]?.status, "fired");
+  const [key] = Object.keys(data.ruleVersions);
+  assert.ok(key);
+  assert.equal(data.ruleVersions[key], 1, "有历史行时保留规则版本");
+
+  // 重新打开页面从历史行读回版本 1，点击同一选项重建应成功而不是 409。
+  sharedLocalStorage(t, []);
+  let rows: WebReminder[] = [];
+  const clientList = createServerReminderList((next) => { rows = next; }, createLocalReminderStore());
+  const load = async () => {
+    const d = await list();
+    return {
+      reminders: d.reminders.map((r) => ({
+        ...r, mode: "push" as const, serverRuleVersion: r.ruleVersion
+      })),
+      ruleVersions: d.ruleVersions
+    };
+  };
+  await clientList.refresh(load);
+  assert.deepEqual(rows.map((r) => r.id), [created.id]);
+  const input = {
+    lineId: "line-38", lineName: "38路", cityId: "006", direction: 1,
+    stationName: "人民广场", nextStationName: "下一站", stationOrder: 5, advance: 1, kind: "alight" as const
+  };
+  const rebuilt = await clientList.create(input, load, (save) => save(async (expectedId, upgradeId, expectedRuleVersion) => {
+    assert.equal(expectedId, undefined);
+    assert.equal(upgradeId, undefined);
+    assert.equal(expectedRuleVersion, 1);
+    const res = await post({ expectedId, upgradeId, expectedRuleVersion });
+    assert.equal(res.status, 201);
+    const json = await res.json();
+    return {
+      ...json.data.reminder, mode: "push" as const, serverRuleVersion: json.data.reminder.ruleVersion
+    };
+  }));
+  assert.ok(rebuilt);
+  assert.equal(rebuilt?.ruleVersion, 2);
+  assert.notEqual(rebuilt?.id, created.id);
+});
+
+test("HTTP 规则版本：取消后的旧版本隔日被回收，完整刷新后原标签页可重建", async (t) => {
+  let now = Date.now();
+  const ctx = await startApp({ now: () => now });
+  t.after(ctx.close);
+  const { token } = await register(ctx.base);
+  const headers = { Authorization: "Bearer " + token };
+  const url = ctx.base + "/api/reminders";
+  const payload = makePayload();
+  const input = {
+    lineId: "line-38", lineName: "38路", cityId: "006", direction: 1,
+    stationName: "人民广场", nextStationName: "下一站", stationOrder: 5, advance: 1, kind: "alight" as const
+  };
+  const load = async () => {
+    const data = (await (await fetch(url, { headers })).json()).data as {
+      reminders: WebReminder[];
+      ruleVersions?: Record<string, number>;
+    };
+    return {
+      reminders: data.reminders.map((r) => ({
+        ...r, mode: "push" as const, serverRuleVersion: r.ruleVersion
+      })),
+      ruleVersions: data.ruleVersions ?? {}
+    };
+  };
+  sharedLocalStorage(t, []);
+  let rows: WebReminder[] = [];
+  const list = createServerReminderList((next) => { rows = next; }, createLocalReminderStore());
+  await list.refresh(load);
+  const createPush = async (expectedRuleVersion: number): Promise<WebReminder> => {
+    const res = await fetch(url, {
+      method: "POST", headers, body: JSON.stringify({ ...payload, expectedRuleVersion })
+    });
+    assert.equal(res.status, 201);
+    const json = await res.json();
+    return {
+      ...json.data.reminder, mode: "push" as const, serverRuleVersion: json.data.reminder.ruleVersion
+    };
+  };
+  const created = await createPush(0);
+  await list.refresh(load);
+  assert.equal(await list.cancel(created, async (id) => {
+    const res = await fetch(url + "/" + id, { method: "DELETE", headers });
+    assert.equal(res.status, 200);
+    return (await res.json()).data;
+  }), true);
+  assert.deepEqual(rows, []);
+  // 原标签页仍记得删除后的版本 2；次日服务端回收版本后，完整刷新应清除它。
+  now += 24 * 3600 * 1000 + 60_000;
+  await new ReminderEngine({
+    store: ctx.store,
+    now: () => now,
+    check: async () => [],
+    send: async () => ({ ok: true, status: 201 })
+  }).tick();
+  await list.refresh(load);
+  const createdAgain = await list.create(input, load, (save) => save(async (expectedId, upgradeId, expectedRuleVersion) => {
+    assert.equal(expectedId, undefined);
+    assert.equal(upgradeId, undefined);
+    assert.equal(expectedRuleVersion, 0, "完整刷新后应清除服务端已回收的旧版本");
+    const res = await fetch(url, {
+      method: "POST", headers, body: JSON.stringify({ ...payload, expectedId, upgradeId, expectedRuleVersion })
+    });
+    assert.equal(res.status, 201);
+    const json = await res.json();
+    return {
+      ...json.data.reminder, mode: "push" as const, serverRuleVersion: json.data.reminder.ruleVersion
+    };
+  }));
+  assert.ok(createdAgain);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0]?.id, createdAgain?.id);
+});
+
+test("后台提醒列表：跨页取消先于列表读取完成，已点击的重设不会变成新建", async (t) => {
+  const ctx = await startApp({});
+  t.after(ctx.close);
+  const { token } = await register(ctx.base);
+  const headers = { Authorization: "Bearer " + token };
+  const url = ctx.base + "/api/reminders";
+  const payload = makePayload();
+  const input = {
+    lineId: "line-38", lineName: "38路", cityId: "006", direction: 1,
+    stationName: "人民广场", nextStationName: "下一站", stationOrder: 5, advance: 1, kind: "alight" as const
+  };
+  const load = async () => {
+    const data = (await (await fetch(url, { headers })).json()).data as {
+      reminders: WebReminder[];
+      ruleVersions?: Record<string, number>;
+    };
+    return {
+      reminders: data.reminders.map((r) => ({
+        ...r, mode: "push" as const, serverRuleVersion: r.ruleVersion
+      })),
+      ruleVersions: data.ruleVersions ?? {}
+    };
+  };
+  const removePush = async (id: string) => {
+    const res = await fetch(url + "/" + id, { method: "DELETE", headers });
+    assert.equal(res.status, 200);
+    return (await res.json()).data;
+  };
+  sharedLocalStorage(t, []);
+  let rowsA: WebReminder[] = [];
+  let rowsB: WebReminder[] = [];
+  const a = createServerReminderList((next) => { rowsA = next; }, createLocalReminderStore());
+  const b = createServerReminderList((next) => { rowsB = next; }, createLocalReminderStore());
+  const createdRes = await fetch(url, {
+    method: "POST", headers, body: JSON.stringify({ ...payload, expectedRuleVersion: 0 })
+  });
+  assert.equal(createdRes.status, 201);
+  const createdJson = await createdRes.json();
+  const created: WebReminder = {
+    ...createdJson.data.reminder, mode: "push", serverRuleVersion: createdJson.data.reminder.ruleVersion
+  };
+  await a.refresh(load);
+  await b.refresh(load);
+  assert.deepEqual(rowsA.map((r) => r.id), [created.id]);
+  assert.deepEqual(rowsB.map((r) => r.id), [created.id]);
+
+  // A 再次打开面板：列表 GET 暂缓在服务端读取之前，页面仍显示原记录。
+  const gate = Promise.withResolvers<void>();
+  const opening = a.refresh(async () => {
+    await gate.promise;
+    return load();
+  });
+  let posts = 0;
+  const creating = a.create(input, load, (save) => save(async () => {
+    posts += 1;
+    assert.fail("目标被取消后不应再发出创建 POST");
+  }));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(posts, 0);
+
+  // B 在 A 的 GET 读取前取消，A 尚未发出 POST。
+  assert.equal(await b.cancel(created, removePush), true);
+  assert.deepEqual(rowsB, []);
+  gate.resolve();
+  await opening;
+  await assert.rejects(creating, /原提醒已取消或变更/);
+  assert.equal(posts, 0);
+  assert.deepEqual(rowsA, []);
+
+  await ctx.store.load();
+  assert.deepEqual(ctx.store.reminders, []);
+  let sends = 0;
+  await new ReminderEngine({
+    store: ctx.store, check: async () => [{ order: 5 }],
+    send: async () => { sends++; return { ok: true, status: 201 }; }
+  }).tick();
+  assert.equal(sends, 0);
+  const restored = new ReminderStore(ctx.store.filePath);
+  await restored.load();
+  assert.deepEqual(restored.reminders, []);
+});
+
+test("HTTP 升级裁决：提交前认领作废授权，提交后认领保留服务端记录", async (t) => {
+  const ctx = await startApp({});
+  t.after(ctx.close);
+  const a = await register(ctx.base);
+  const b = await register(ctx.base);
+  const headersA = { Authorization: "Bearer " + a.token };
+  const url = ctx.base + "/api/reminders";
+  const payload = makePayload();
+  const prepare = async () => (await (await fetch(ctx.base + "/api/reminder-upgrades", {
+    method: "POST", headers: headersA
+  })).json()).data as { clientId: string; upgradeId: string };
+  const claim = (token: string, id: string) => fetch(
+    ctx.base + "/api/reminder-upgrades/" + id + "/claim",
+    { method: "POST", headers: { Authorization: "Bearer " + token } }
+  );
+  const post = (token: string, extra: Record<string, unknown>) => fetch(url, {
+    method: "POST", headers: { Authorization: "Bearer " + token }, body: JSON.stringify({ ...payload, ...extra })
+  });
+
+  // 其他客户端无法认领或作废本客户端的升级授权。
+  const bound = await prepare();
+  assert.deepEqual((await (await claim(b.token, bound.upgradeId)).json()).data, { server: false });
+  assert.equal((await post(a.token, { upgradeId: bound.upgradeId })).status, 201);
+  const boundRecord = ctx.store.reminders[0];
+  assert.ok(boundRecord);
+  assert.equal((await fetch(url + "/" + boundRecord.id, { method: "DELETE", headers: headersA })).status, 200);
+
+  // 未提交的升级：认领作废授权，之后的创建只能得到 409。
+  const before = await prepare();
+  assert.deepEqual((await (await claim(a.token, before.upgradeId)).json()).data, { server: false });
+  assert.equal((await post(a.token, { upgradeId: before.upgradeId })).status, 409);
+  assert.equal((await fetch(ctx.base + "/api/reminder-upgrades/" + before.upgradeId + "/claim", {
+    method: "POST"
+  })).status, 401);
+
+  // 已提交的升级：认领返回服务端已负责，记录保留且不会重复创建。
+  const after = await prepare();
+  assert.equal((await post(a.token, { upgradeId: after.upgradeId })).status, 201);
+  const claimed = await claim(a.token, after.upgradeId);
+  assert.equal(claimed.status, 200);
+  assert.deepEqual((await claimed.json()).data, { server: true });
+  assert.equal(ctx.store.reminders.length, 1);
+  assert.equal(ctx.store.reminders[0]?.upgradeId, after.upgradeId);
+  assert.equal((await post(a.token, { upgradeId: after.upgradeId })).status, 201, "丢响应重试仍取回原记录");
+  assert.equal(ctx.store.reminders.length, 1);
+
+  // 已作废或未知的升级 ID 认领返回本地兜底。
+  const used = await prepare();
+  assert.deepEqual((await (await claim(a.token, used.upgradeId)).json()).data, { server: false });
+  assert.deepEqual((await (await claim(a.token, used.upgradeId)).json()).data, { server: false });
+});
+
+test("HTTP 本地升级：升级提交在途时到站，按升级 ID 裁决只本地投递一次", async (t) => {
+  const ctx = await startApp({});
+  t.after(ctx.close);
+  const { token } = await register(ctx.base);
+  const headers = { Authorization: "Bearer " + token };
+  const upgrades = upgradeApi(ctx.base, token);
+  const payload = makePayload();
+  const source: WebReminder = {
+    ...payload, id: "local-A", ruleVersion: "v1", mode: "local", status: "active",
+    createdAt: Date.now(), expiresAt: Date.now() + 60_000
+  } as WebReminder;
+  sharedLocalStorage(t, [source]);
+  const local = createLocalReminderStore();
+  let rows: WebReminder[] = [];
+  const list = createServerReminderList((next) => { rows = next; }, local, upgrades);
+  const url = ctx.base + "/api/reminders";
+  const load = async () => {
+    const data = (await (await fetch(url, { headers })).json()).data as {
+      reminders: WebReminder[];
+      ruleVersions?: Record<string, number>;
+    };
+    return {
+      reminders: data.reminders.map((r) => ({
+        ...r, mode: "push" as const, serverRuleVersion: r.ruleVersion
+      })),
+      ruleVersions: data.ruleVersions ?? {}
+    };
+  };
+  await list.refresh(load);
+  const held = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const creating = list.create(source, load, (save) => save(async (expectedId, upgradeId) => {
+    assert.ok(upgradeId);
+    held.resolve();
+    await release.promise; // 创建 POST 尚未进入服务端
+    const res = await fetch(url, {
+      method: "POST", headers, body: JSON.stringify({ ...payload, expectedId, upgradeId })
+    });
+    const json = await res.json();
+    if (!res.ok) throw new ApiClientError(json.error, res.status);
+    return {
+      ...json.data.reminder, mode: "push" as const, serverRuleVersion: json.data.reminder.ruleVersion
+    } as WebReminder;
+  }));
+  await held.promise;
+  const pending = local.current("real")[0];
+  assert.ok(pending?.pendingUpgrade, "升级已写入待确认 ID");
+
+  // 到站时升级仍在提交：由服务端裁决作废授权，前台本地兜底投递一次。
+  const notifications: string[] = [];
+  await pollLocalReminders({
+    current: () => local.current("real"),
+    change: (edit) => local.change("real", edit),
+    query: async () => [{ order: 5 }],
+    confirm: (record) => list.confirmLocal(record, load),
+    notify: async (alert, active) => { if (active()) notifications.push(alert.id); }
+  });
+  assert.deepEqual(notifications, [source.id]);
+  const fired = local.current("real").find((r) => r.id === source.id);
+  assert.equal(fired?.status, "fired");
+  assert.equal(fired?.pendingUpgrade, undefined);
+
+  // 放行 POST 后服务端已无升级授权，不会创建后台提醒。
+  release.resolve();
+  await assert.rejects(creating, (err: unknown) => err instanceof ApiClientError && err.status === 409);
+  await ctx.store.load();
+  assert.deepEqual(ctx.store.reminders, []);
+  let sends = 0;
+  await new ReminderEngine({
+    store: ctx.store,
+    check: async () => [{ order: 5 }],
+    send: async () => { sends++; return { ok: true, status: 201 }; }
+  }).tick();
+  assert.equal(sends, 0);
+  const restored = new ReminderStore(ctx.store.filePath);
+  await restored.load();
+  assert.deepEqual(restored.reminders, []);
+});
+
+test("HTTP 本地升级：服务端已创建时前台不再投递，创建失败时保留本地兜底", async (t) => {
+  const ctx = await startApp({});
+  t.after(ctx.close);
+  const { token } = await register(ctx.base);
+  const headers = { Authorization: "Bearer " + token };
+  const upgrades = upgradeApi(ctx.base, token);
+  const payload = makePayload();
+  const url = ctx.base + "/api/reminders";
+  const load = async () => {
+    const data = (await (await fetch(url, { headers })).json()).data as {
+      reminders: WebReminder[];
+      ruleVersions?: Record<string, number>;
+    };
+    return {
+      reminders: data.reminders.map((r) => ({
+        ...r, mode: "push" as const, serverRuleVersion: r.ruleVersion
+      })),
+      ruleVersions: data.ruleVersions ?? {}
+    };
+  };
+
+  // 情形一：服务端已经提交升级（例如 201 迟到），按升级 ID 裁决由服务端投递。
+  const committedTicket = await upgrades.prepareUpgrade();
+  const committedRes = await fetch(url, {
+    method: "POST", headers,
+    body: JSON.stringify({ ...payload, upgradeId: committedTicket.upgradeId })
+  });
+  assert.equal(committedRes.status, 201);
+  const committed: WebReminder = {
+    ...payload, id: "local-committed", ruleVersion: "v1", mode: "local", status: "active",
+    createdAt: Date.now(), expiresAt: Date.now() + 60_000,
+    pendingUpgrade: committedTicket
+  } as WebReminder;
+  sharedLocalStorage(t, [committed]);
+  {
+    const local = createLocalReminderStore();
+    let rows: WebReminder[] = [];
+    const list = createServerReminderList((next) => { rows = next; }, local, upgrades);
+    const notifications: string[] = [];
+    await pollLocalReminders({
+      current: () => local.current("real"),
+      change: (edit) => local.change("real", edit),
+      query: async () => [{ order: 5 }],
+      confirm: (record) => list.confirmLocal(record, load),
+      notify: async (alert, active) => { if (active()) notifications.push(alert.id); }
+    });
+    assert.deepEqual(notifications, [], "服务端已创建时前台不重复通知");
+    assert.deepEqual(local.current("real"), [], "本地副本按升级 ID 移除");
+    assert.deepEqual(rows.map((r) => r.id), [ctx.store.reminders[0]?.id]);
+  }
+  let sends = 0;
+  await new ReminderEngine({
+    store: ctx.store,
+    check: async () => [{ order: 5 }],
+    send: async () => { sends++; return { ok: true, status: 201 }; }
+  }).tick();
+  assert.equal(sends, 1, "后台只发送一次");
+  assert.equal(ctx.store.reminders[0]?.status, "fired");
+});
+
+test("HTTP 本地升级：升级请求确实失败时保留前台本地兜底", async (t) => {
+  const ctx = await startApp({});
+  t.after(ctx.close);
+  const { token } = await register(ctx.base);
+  const headers = { Authorization: "Bearer " + token };
+  const upgrades = upgradeApi(ctx.base, token);
+  const payload = makePayload();
+  const url = ctx.base + "/api/reminders";
+  const load = async () => {
+    const data = (await (await fetch(url, { headers })).json()).data as {
+      reminders: WebReminder[];
+      ruleVersions?: Record<string, number>;
+    };
+    return {
+      reminders: data.reminders.map((r) => ({
+        ...r, mode: "push" as const, serverRuleVersion: r.ruleVersion
+      })),
+      ruleVersions: data.ruleVersions ?? {}
+    };
+  };
+  const source: WebReminder = {
+    ...payload, id: "local-failed", ruleVersion: "v2", mode: "local", status: "active",
+    createdAt: Date.now(), expiresAt: Date.now() + 60_000
+  } as WebReminder;
+  sharedLocalStorage(t, [source]);
+  const local = createLocalReminderStore();
+  let rows: WebReminder[] = [];
+  const list = createServerReminderList((next) => { rows = next; }, local, upgrades);
+  await list.refresh(load);
+  await assert.rejects(list.create(source, load, (save) => save(async () => {
+    throw new TypeError("offline");
+  })), /offline/);
+  assert.ok(local.current("real")[0]?.pendingUpgrade);
+  const notifications: string[] = [];
+  await pollLocalReminders({
+    current: () => local.current("real"),
+    change: (edit) => local.change("real", edit),
+    query: async () => [{ order: 5 }],
+    confirm: (record) => list.confirmLocal(record, load),
+    notify: async (alert, active) => { if (active()) notifications.push(alert.id); }
+  });
+  assert.deepEqual(notifications, [source.id]);
+  assert.equal(rows.length, 0);
+  assert.equal(local.current("real")[0]?.status, "fired");
+  assert.equal(local.current("real")[0]?.pendingUpgrade, undefined);
+  await ctx.store.load();
+  assert.deepEqual(ctx.store.reminders, []);
+  let sends = 0;
+  await new ReminderEngine({
+    store: ctx.store,
+    check: async () => [{ order: 5 }],
+    send: async () => { sends++; return { ok: true, status: 201 }; }
+  }).tick();
+  assert.equal(sends, 0);
 });

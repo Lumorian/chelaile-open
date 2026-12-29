@@ -1241,3 +1241,96 @@ for (const knownOld of [true, false]) {
       verifyLostSubscription(t, knownOld, refreshFailure));
   }
 }
+
+async function verifySilentRotation(t: import("node:test").TestContext, refreshFailure: boolean) {
+  const { ensurePushSubscription } = await import(
+    `../apps/web/src/push.ts?silent=${refreshFailure}`
+  );
+  const { api } = await import("../apps/web/src/api.ts");
+  const { ReminderStore, ReminderEngine } = await import("../packages/server/src/reminders.ts");
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = await mkdtemp(join(tmpdir(), "chelaile-silent-sub-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new ReminderStore(join(dir, "reminders.json"));
+  const entries: Record<string, unknown> = {};
+  const messages: unknown[] = [];
+  const subscription = (endpoint: string) => ({
+    endpoint,
+    options: { applicationServerKey: new Uint8Array([1]).buffer },
+    toJSON: () => ({ endpoint, keys: { p256dh: endpoint + "-key", auth: endpoint + "-auth" } })
+  });
+  let current = subscription("A");
+  const reg = Object.assign(new EventTarget(), {
+    active: { postMessage: (message: unknown) => messages.push(message) },
+    pushManager: {
+      getSubscription: async () => current,
+      subscribe: async () => { throw new Error("同一公钥下不应重新订阅"); }
+    }
+  });
+  const install = (target: object, name: string, value: unknown) => {
+    const descriptor = Object.getOwnPropertyDescriptor(target, name);
+    Object.defineProperty(target, name, { configurable: true, value });
+    t.after(() => {
+      if (descriptor) Object.defineProperty(target, name, descriptor);
+      else Reflect.deleteProperty(target, name);
+    });
+  };
+  install(globalThis, "indexedDB", fakeIndexedDb(entries));
+  install(globalThis, "localStorage", { getItem: () => JSON.stringify({ clientId: "device", token: "token" }) });
+  install(globalThis, "Notification", { permission: "granted" });
+  install(globalThis, "window", { isSecureContext: true, PushManager: {}, Notification });
+  install(navigator, "serviceWorker", { register: async () => reg, ready: Promise.resolve(reg) });
+  t.mock.method(api, "pushVapidPublicKey", async () => ({ publicKey: "AQ" }));
+  let attempts = 0;
+  t.mock.method(api, "refreshSubscription", async (payload: Parameters<typeof api.refreshSubscription>[0]) => {
+    assert.equal(payload.oldEndpoint, "A");
+    assert.equal(payload.subscription.endpoint, "B");
+    if (++attempts === 1 && refreshFailure) throw new Error("offline");
+    const updated = await store.commit((draft) =>
+      draft.updateSubscription("device", payload.subscription, payload.oldEndpoint)
+    );
+    return { updated };
+  });
+  const rule = {
+    clientId: "device", cityId: "241", lineId: "1", lineName: "1路", direction: 0,
+    stationName: "A站", kind: "board" as const, advance: 0
+  };
+  const first = await ensurePushSubscription();
+  assert.equal(first.endpoint, "A");
+  store.add({ ...rule, stationOrder: 5, subscription: first });
+  await store.save();
+  assert.equal(attempts, 0);
+  // 浏览器已自行换到同一 VAPID 公钥下的新订阅 B，但未派发 pushsubscriptionchange，页面也没有重开。
+  current = subscription("B");
+  if (refreshFailure) {
+    await assert.rejects(ensurePushSubscription(), /offline/);
+    assert.ok(entries.pendingPushRefresh, "迁移失败时保留待同步任务供重试");
+    assert.deepEqual(messages, [{ type: "RETRY_PUSH_REFRESH" }]);
+  }
+  const next = await ensurePushSubscription();
+  assert.equal(next.endpoint, "B");
+  assert.equal(attempts, refreshFailure ? 2 : 1);
+  assert.equal(entries.pendingPushRefresh, undefined);
+  store.add({ ...rule, stationOrder: 6, subscription: next });
+  await store.save();
+  await store.load();
+  const sent: string[] = [];
+  await new ReminderEngine({
+    store,
+    check: async (record) => [{ order: record.stationOrder }],
+    send: async (sub) => {
+      assert.equal(sub.endpoint, "B", "旧端点 A 不应再被使用");
+      sent.push(sub.endpoint);
+      return { ok: true, status: 201 };
+    }
+  }).tick();
+  assert.deepEqual(sent, ["B", "B"]);
+  assert.deepEqual(store.reminders.map((r) => r.status), ["fired", "fired"]);
+}
+
+for (const refund of [false, true]) {
+  test(`页面保持打开时浏览器静默换到同一公钥的新订阅${refund ? "且首次同步失败" : ""}，两条规则都投向新订阅`, (t) =>
+    verifySilentRotation(t, refund));
+}
