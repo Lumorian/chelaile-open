@@ -265,6 +265,10 @@ function mapServerReminder(r: ServerReminderPayload): WebReminder {
   };
 }
 
+async function loadServerReminders() {
+  return (await api.listReminders()).reminders.map(mapServerReminder);
+}
+
 interface StoreValue {
   page: Page;
   navigate: (page: Page) => void;
@@ -439,7 +443,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const refreshReminders = useCallback(async () => {
     if (demoModeRef.current) return;
     try {
-      await serverList.refresh(async () => (await api.listReminders()).reminders.map(mapServerReminder));
+      await serverList.refresh(loadServerReminders);
     } catch {
       // 离线或服务端不可用时保留上次状态
     }
@@ -516,63 +520,52 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       }
 
       if (input.lineId.startsWith("demo-")) throw new Error("请在演示模式下设置样例线路提醒");
-      const env = getPushEnvironment();
-      if (env.supported) {
-        const expectedId = serverReminders.find((r) => r.status === "active" && ruleKey(r) === ruleKey(input))?.id;
-        let mapped: WebReminder | null | undefined;
-        try {
-          mapped = await serverList.write(input, async (current) => {
+      const result = await serverList.create(input, loadServerReminders, async (save) => {
+        const env = getPushEnvironment();
+        let reason = env.reason ?? "当前环境不支持 Web Push";
+        if (env.supported) {
+          try {
             const subscription = await ensurePushSubscription();
-            if (!current()) return null;
-            const result = await api.createReminder({ ...input, expectedId, subscription, direction, ttlMinutes });
-            return mapServerReminder(result.reminder);
-          }, (record) => {
-            if (record) serverList.upsert(record);
-          }, refreshReminders);
-        } catch (err) {
-          if (err instanceof ApiClientError && err.status === 409) await refreshReminders();
-          if (err instanceof PushFallbackError) {
-            const reason = err.message || "推送不可用";
-            await upsertLocal(makeLocal(reason));
+            const mapped = await save(async (expectedId) => {
+              const response = await api.createReminder({ ...input, expectedId, subscription, direction, ttlMinutes });
+              return mapServerReminder(response.reminder);
+            });
+            if (!mapped) return null;
+            await changeLocal((prev) => prev.filter((r) => !(r.status === "active" && ruleKey(r) === ruleKey(mapped))));
             return {
-              mode: "local",
-              message: `系统推送未开启（${reason}），已改用本地提醒：应用在前台时每 15 秒检查一次`
+              mode: "push" as const,
+              message: "已开启后台提醒：服务端每 15 秒检查一次，应用退到后台也会推送"
             };
+          } catch (err) {
+            if (err instanceof ApiClientError && err.status === 409) await refreshReminders();
+            // 网络或注册错误不能伪装成“推送未开启”。
+            if (!(err instanceof PushFallbackError)) throw err;
+            reason = err.message || "推送不可用";
           }
-          // 网络、Service Worker 注册等错误不能伪装成“推送未开启”，交给调用方提示并允许重试。
-          throw err;
         }
-        if (!mapped) return null;
-        // 若之前因推送不可用创建过同规则本地提醒，升级后移除避免重复
-        await changeLocal((prev) => prev.filter((r) => !(r.status === "active" && ruleKey(r) === ruleKey(mapped))));
+        await upsertLocal(makeLocal(reason));
         return {
-          mode: "push",
-          message: "已开启后台提醒：服务端每 15 秒检查一次，应用退到后台也会推送"
+          mode: "local" as const,
+          message: env.supported
+            ? `系统推送未开启（${reason}），已改用本地提醒：应用在前台时每 15 秒检查一次`
+            : `已开启本地提醒：${reason}。应用在前台时每 15 秒检查一次`
         };
-      }
-
-      const reason = env.reason ?? "当前环境不支持 Web Push";
-      await upsertLocal(makeLocal(reason));
-      return {
-        mode: "local",
-        message: `已开启本地提醒：${reason}。应用在前台时每 15 秒检查一次`
-      };
+      });
+      return result ?? null;
     },
-    [demoMode, upsertLocal, changeLocal, serverReminders, serverList, refreshReminders]
+    [demoMode, upsertLocal, changeLocal, serverList, refreshReminders]
   );
 
   const cancelReminder = useCallback(
     async (record: WebReminder): Promise<boolean> => {
-      const { id } = record;
-      if (record.mode === "local") {
-        await changeLocal((prev) => prev.filter((r) => r.id !== id));
+      const removeLocal = () => changeLocal((prev) => prev.filter((r) => r.id !== record.id));
+      if (demoMode) {
+        await removeLocal();
         return true;
       }
-      const result = await serverList.write(record, () => api.deleteReminder(id),
-        () => serverList.remove(id), refreshReminders);
-      return !!result;
+      return !!(await serverList.cancel(record, api.deleteReminder, removeLocal));
     },
-    [changeLocal, serverList, refreshReminders]
+    [demoMode, changeLocal, serverList]
   );
 
   // 浏览器可能轮换推送订阅（pushsubscriptionchange）：启动时与 SW 通知时同步到服务端

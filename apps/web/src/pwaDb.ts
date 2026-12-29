@@ -113,3 +113,26 @@ export async function nextPushVersion(): Promise<number> {
     db.close();
   }
 }
+
+/** 与 SW 共用的待同步任务必须在同一读写事务里比较和更新，避免覆盖较新的轮换。 */
+export async function kvUpdate<T>(key: string, edit: (current: T | undefined) => T | undefined): Promise<T | undefined> {
+  const db = await openPwaDb();
+  try {
+    return await new Promise<T | undefined>((resolve, reject) => {
+      const tx = db.transaction(PWA_STORE, "readwrite");
+      const store = tx.objectStore(PWA_STORE);
+      const request = store.get(key);
+      let next: T | undefined;
+      request.onsuccess = () => {
+        next = edit(request.result);
+        if (next === request.result) return;
+        if (next) store.put(next, key);
+        else store.delete(key);
+      };
+      tx.oncomplete = () => resolve(next);
+      tx.onerror = tx.onabort = () => reject(tx.error ?? new Error("更新失败"));
+    });
+  } finally {
+    db.close();
+  }
+}

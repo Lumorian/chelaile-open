@@ -23,7 +23,7 @@ export function ReminderSheet({ onClose, lineId, lineName, cityId, direction = 0
   const sheet = useRef<HTMLDivElement>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [cancelingId, setCancelingId] = useState<string | null>(null);
-  const [result, setResult] = useState<{ mode: "push" | "local" | "error"; message: string } | null>(null);
+  const [result, setResult] = useState<{ key: string; mode: "push" | "local" | "error"; message: string } | null>(null);
 
   useEffect(() => {
     void refreshReminders();
@@ -56,13 +56,13 @@ export function ReminderSheet({ onClose, lineId, lineName, cityId, direction = 0
         kind: option.kind
       });
       if (!sheet.current || !res) return;
-      setResult(res);
+      setResult({ ...res, key: option.key });
       showToast(res.mode === "push" ? "已开启后台推送提醒" : "已开启本地提醒");
     } catch (err) {
       if (!sheet.current) return;
       const message = err instanceof Error ? err.message : "设置提醒失败";
       showToast(message);
-      setResult({ mode: "error", message });
+      setResult({ key: option.key, mode: "error", message });
     } finally {
       setBusyKey(null);
     }
@@ -72,7 +72,12 @@ export function ReminderSheet({ onClose, lineId, lineName, cityId, direction = 0
     setCancelingId(record.id);
     try {
       const ok = await cancelReminder(record);
-      if (sheet.current && ok) showToast("已取消提醒");
+      if (sheet.current && ok) {
+        if (record.status === "active") {
+          setResult((prev) => prev?.key === `${record.kind}-${record.advance}` ? null : prev);
+        }
+        showToast("已取消提醒");
+      }
     } catch (err) {
       if (sheet.current) showToast(err instanceof Error ? err.message : "取消提醒失败");
     } finally {

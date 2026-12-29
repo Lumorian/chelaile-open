@@ -991,3 +991,80 @@ for (const applied of [false, true]) {
     assert.equal(entries.pendingPushRefresh, undefined);
   });
 }
+
+test("页面更换 VAPID：不依赖 SW 轮换事件，迁移失败保留任务，重试后两条规则都投向新订阅", async (t) => {
+  const { ensurePushSubscription } = await import("../apps/web/src/push.ts");
+  const { api } = await import("../apps/web/src/api.ts");
+  const { ReminderStore, ReminderEngine } = await import("../packages/server/src/reminders.ts");
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = await mkdtemp(join(tmpdir(), "chelaile-vapid-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new ReminderStore(join(dir, "reminders.json"));
+  const entries: Record<string, unknown> = {};
+  const messages: unknown[] = [];
+  let key = "AQ";
+  let unsubscribed = 0;
+  const subscription = (endpoint: string, byte: number) => ({
+    endpoint,
+    options: { applicationServerKey: new Uint8Array([byte]).buffer },
+    toJSON: () => ({ endpoint, keys: { p256dh: endpoint + "-key", auth: endpoint + "-auth" } }),
+    unsubscribe: async () => { unsubscribed++; return true; }
+  });
+  let current = subscription("A", 1);
+  const reg = Object.assign(new EventTarget(), {
+    active: { postMessage: (message: unknown) => messages.push(message) },
+    pushManager: {
+      getSubscription: async () => current,
+      subscribe: async () => current = subscription("B", 2)
+    }
+  });
+  const install = (target: object, name: string, value: unknown) => {
+    const descriptor = Object.getOwnPropertyDescriptor(target, name);
+    Object.defineProperty(target, name, { configurable: true, value });
+    t.after(() => {
+      if (descriptor) Object.defineProperty(target, name, descriptor);
+      else Reflect.deleteProperty(target, name);
+    });
+  };
+  install(globalThis, "indexedDB", fakeIndexedDb(entries));
+  install(globalThis, "localStorage", { getItem: () => JSON.stringify({ clientId: "device", token: "token" }) });
+  install(globalThis, "Notification", { permission: "granted" });
+  install(globalThis, "window", { isSecureContext: true, PushManager: {}, Notification });
+  install(navigator, "serviceWorker", { register: async () => reg, ready: Promise.resolve(reg) });
+  t.mock.method(api, "pushVapidPublicKey", async () => ({ publicKey: key }));
+  let attempts = 0;
+  t.mock.method(api, "refreshSubscription", async (payload: Parameters<typeof api.refreshSubscription>[0]) => {
+    assert.equal(payload.oldEndpoint, "A");
+    assert.equal(payload.subscription.endpoint, "B");
+    if (++attempts === 1) throw new Error("offline");
+    const updated = await store.commit((draft) => draft.updateSubscription("device", payload.subscription, payload.oldEndpoint));
+    return { updated };
+  });
+  const rule = {
+    clientId: "device", cityId: "241", lineId: "1", lineName: "1路", direction: 0,
+    stationName: "A站", kind: "board" as const, advance: 0
+  };
+  store.add({ ...rule, stationOrder: 5, subscription: await ensurePushSubscription() });
+  await store.save();
+  assert.equal(attempts, 0);
+  key = "Ag";
+  await assert.rejects(ensurePushSubscription(), /offline/);
+  assert.ok(entries.pendingPushRefresh);
+  assert.deepEqual(messages, [{ type: "RETRY_PUSH_REFRESH" }]);
+  const next = await ensurePushSubscription();
+  assert.equal(attempts, 2);
+  assert.equal(unsubscribed, 1);
+  assert.equal(entries.pendingPushRefresh, undefined);
+  store.add({ ...rule, stationOrder: 6, subscription: next });
+  await store.save();
+  await store.load();
+  const sent: string[] = [];
+  await new ReminderEngine({
+    store, check: async (record) => [{ order: record.stationOrder }],
+    send: async (sub) => { sent.push(sub.endpoint); return { ok: true, status: 201 }; }
+  }).tick();
+  assert.deepEqual(sent, ["B", "B"]);
+  assert.deepEqual(store.reminders.map((r) => r.status), ["fired", "fired"]);
+});

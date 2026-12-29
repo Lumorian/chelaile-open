@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { useStore, type GeoSource, type WebReminder } from "../store.tsx";
+import { reminderWriteKey } from "../lib/serverReminderList.ts";
 import { CitySheet } from "../components/CitySheet.tsx";
 import {
   enablePushAndTest,
@@ -44,6 +45,7 @@ export function SettingsView() {
   const [sheet, setSheet] = useState(false);
   const [lat, setLat] = useState(String(geo.lat));
   const [lng, setLng] = useState(String(geo.lng));
+  const [canceling, setCanceling] = useState<string[]>([]);
   const [testing, setTesting] = useState(false);
   const [, setRevision] = useState(0);
   const [, setInstallTick] = useState(0);
@@ -90,11 +92,15 @@ export function SettingsView() {
   };
 
   const onCancelReminder = async (record: WebReminder) => {
+    const key = reminderWriteKey(record);
+    setCanceling((keys) => [...keys, key]);
     try {
       const ok = await cancelReminder(record);
       if (ok) showToast(record.status === "active" ? "已取消提醒" : "已删除提醒");
     } catch (err) {
       showToast(err instanceof Error ? err.message : "取消提醒失败");
+    } finally {
+      setCanceling((keys) => keys.filter((k) => k !== key));
     }
   };
 
@@ -206,6 +212,7 @@ export function SettingsView() {
           <div className="reminder-list">
             {reminders.map((r) => {
               const active = r.status === "active";
+              const pending = canceling.includes(reminderWriteKey(r));
               return (
                 <div className="reminder-manage" key={r.id}>
                   <div className="reminder-main">
@@ -228,9 +235,10 @@ export function SettingsView() {
                   </div>
                   <button
                     className="reminder-action"
+                    disabled={pending}
                     onClick={() => void onCancelReminder(r)}
                   >
-                    {active ? "取消" : "删除"}
+                    {pending ? "处理中" : active ? "取消" : "删除"}
                   </button>
                 </div>
               );

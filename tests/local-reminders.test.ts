@@ -289,7 +289,7 @@ test("前台跨轮：慢查询只占一个名额，同参数合并，其余线�
 test("后台提醒列表：迟到的响应不能覆盖创建、取消、更新的列表或模式切换", async () => {
   const record: WebReminder = { ...local("A"), mode: "push", id: "server-A" };
   let rows: WebReminder[] = [];
-  const list = createServerReminderList((edit) => { rows = edit(rows); });
+  const list = createServerReminderList((next) => { rows = next; });
   const delay = () => {
     const response = Promise.withResolvers<WebReminder[]>();
     const pending = list.refresh(() => response.promise);
@@ -316,31 +316,60 @@ test("后台提醒列表：迟到的响应不能覆盖创建、取消、更新�
   assert.deepEqual(rows, []);
 });
 
-test("后台提醒列表：重设先提交、取消先返回，迟到的 201 不能恢复已删除的提醒", async () => {
+test("后台提醒列表：重设已提交但 201 迟到，取消排队且不阻塞其他规则或历史记录", async () => {
   const record: WebReminder = { ...local("A"), mode: "push", id: "server-A" };
   const other = { ...record, id: "server-B", advance: 1 };
   const history: WebReminder = { ...record, id: "history-B", advance: 1, status: "fired" };
   let rows = [record, other, history];
-  const list = createServerReminderList((edit) => { rows = edit(rows); });
+  const list = createServerReminderList((next) => { rows = next; });
   const reset = Promise.withResolvers<WebReminder>();
   const unrelated = Promise.withResolvers<WebReminder>();
-  let refreshes = 0;
-  const reconcile = () => list.refresh(async () => {
-    refreshes++;
-    return [other];
-  });
-  const pending = list.write(record, () => reset.promise, list.upsert, reconcile);
-  const independent = list.write(other, () => unrelated.promise, list.upsert, reconcile);
-  await list.write(history, async () => 200, () => list.remove(history.id), reconcile);
-  await list.write(record, async () => 200, () => list.remove(record.id), reconcile);
-  assert.deepEqual(rows, [other]);
+  const load = async () => rows;
+  await list.refresh(load);
+  const deleted: string[] = [];
+  const remove = async (id: string) => deleted.push(id);
+  const pending = list.create(record, load, (save) => save(() => reset.promise));
+  const independent = list.create(other, load, (save) => save(() => unrelated.promise));
+  const cancel = list.cancel(record, remove, assert.fail);
+  await list.cancel(history, remove, assert.fail);
+  assert.deepEqual(deleted, [history.id]);
   reset.resolve({ ...record, expiresAt: record.expiresAt + 5000 });
   assert.equal(await pending, undefined);
+  assert.equal(await cancel, true);
+  assert.deepEqual(deleted, [history.id, record.id]);
   assert.deepEqual(rows, [other]);
-  assert.equal(refreshes, 1);
   const updated = { ...other, expiresAt: other.expiresAt + 1000 };
   unrelated.resolve(updated);
   await independent;
   assert.deepEqual(rows, [updated]);
-  assert.equal(refreshes, 1);
+});
+
+test("后台提醒列表：首次读取失败时不盲目创建，重试后使用原 ID", async () => {
+  const record: WebReminder = { ...local("A"), mode: "push", id: "server-A" };
+  const list = createServerReminderList(() => {});
+  const offline = async () => { throw new Error("offline"); };
+  await assert.rejects(list.create(record, offline, (save) => save(assert.fail)), /offline/);
+  await list.create(record, async () => [record], (save) => save(async (id) => {
+    assert.equal(id, record.id);
+    return record;
+  }));
+});
+
+test("后台提醒列表：升级后删除失败保留后台记录，响应丢失时不报告取消成功", async () => {
+  const record = local("A");
+  const push = { ...record, mode: "push" as const, id: "server-A" };
+  let rows: WebReminder[] = [];
+  const list = createServerReminderList((next) => { rows = next; });
+  const load = async () => [];
+  await list.refresh(load);
+  const fail = async () => { throw new Error("offline"); };
+  const lost = list.create(record, load, (save) => save(fail));
+  const first = list.cancel(record, assert.fail, assert.fail);
+  await assert.rejects(lost, /offline/);
+  await assert.rejects(first, /未能确认/);
+  const upgrade = list.create(record, load, (save) => save(async () => push));
+  const cancel = list.cancel(record, fail, assert.fail);
+  await upgrade;
+  await assert.rejects(cancel, /offline/);
+  assert.deepEqual(rows, [push]);
 });

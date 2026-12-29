@@ -8,6 +8,7 @@ import { mkdir, mkdtemp, rename, rm, rmdir } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { pollLocalReminders } from "../apps/web/src/lib/localReminders.ts";
+import { createServerReminderList } from "../apps/web/src/lib/serverReminderList.ts";
 import type { WebReminder } from "../apps/web/src/store.tsx";
 import type { ChelaileClient } from "../packages/protocol/src/index.ts";
 import { createApp } from "../packages/server/src/app.ts";
@@ -650,5 +651,68 @@ for (const action of ["创建", "删除", "重设", "轮换"]) {
     if (action === "删除") assert.equal(ctx.store.reminders.length, 0);
     else if (action === "轮换") assert.equal(ctx.store.reminders[0].subscription.version, 2);
     else assert.equal(ctx.store.reminders[0].stationName, "新站名");
+  });
+}
+
+for (const upgrade of [false, true]) {
+  test(`HTTP 提醒：${upgrade ? "升级本地提醒" : "首次列表延迟时重设"}期间取消，重载后无记录且不投递`, async (t) => {
+    const ctx = await startApp({});
+    t.after(ctx.close);
+    const { token } = await register(ctx.base);
+    const headers = { Authorization: "Bearer " + token };
+    const url = ctx.base + "/api/reminders";
+    const payload = makePayload();
+    const post = async (expectedId?: string): Promise<WebReminder> => {
+      const response = await fetch(url, { method: "POST", headers, body: JSON.stringify({ ...payload, expectedId }) });
+      assert.equal(response.status, 201);
+      return { ...(await response.json()).data.reminder, mode: "push" };
+    };
+    const record = upgrade
+      ? { ...payload, id: "local-A", mode: "local", status: "active" } as WebReminder
+      : await post();
+    let rows: WebReminder[] = [];
+    let local = upgrade;
+    const list = createServerReminderList((next) => { rows = next; });
+    const first = Promise.withResolvers<WebReminder[]>();
+    const opening = list.refresh(() => first.promise);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let called = false;
+    const create = list.create(record, assert.fail, (save) => save(async (expectedId) => {
+      called = true;
+      entered.resolve();
+      assert.equal(expectedId, upgrade ? undefined : record.id);
+      await release.promise;
+      const result = await post(expectedId);
+      local = false;
+      return result;
+    }));
+    const response = await fetch(url, { headers });
+    assert.equal(called, false);
+    first.resolve((await response.json()).data.reminders);
+    await opening;
+    await entered.promise;
+    const deleted: string[] = [];
+    const cancel = list.cancel(record, async (id) => {
+      deleted.push(id);
+      assert.equal((await fetch(url + "/" + id, { method: "DELETE", headers })).status, 200);
+    }, async () => { local = false; });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(deleted, []);
+    assert.equal(local, upgrade);
+    release.resolve();
+    await create;
+    assert.equal(await cancel, true);
+    assert.equal(deleted.length, 1);
+    assert.equal(local, false);
+    assert.deepEqual(rows, []);
+    await ctx.store.load();
+    assert.deepEqual(ctx.store.reminders, []);
+    let sent = 0;
+    await new ReminderEngine({
+      store: ctx.store, check: async () => [{ order: 5 }],
+      send: async () => { sent++; return { ok: true, status: 201 }; }
+    }).tick();
+    assert.equal(sent, 0);
   });
 }
