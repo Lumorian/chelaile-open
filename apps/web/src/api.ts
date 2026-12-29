@@ -387,6 +387,7 @@ export const api = {
     nextStationName: string;
     lineNo?: string;
     targetOrder: number | string;
+    maxAgeMs?: number;
     cityId: string;
     lat?: number;
     lng?: number;

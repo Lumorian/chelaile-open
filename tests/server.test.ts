@@ -7,6 +7,8 @@ import { createECDH, randomBytes } from "node:crypto";
 import { mkdir, mkdtemp, rename, rm, rmdir } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { pollLocalReminders } from "../apps/web/src/lib/localReminders.ts";
+import type { WebReminder } from "../apps/web/src/store.tsx";
 import type { ChelaileClient } from "../packages/protocol/src/index.ts";
 import { createApp } from "../packages/server/src/app.ts";
 import { ReminderEngine, ReminderStore } from "../packages/server/src/reminders.ts";
@@ -347,6 +349,69 @@ test("HTTP 线路详情缓存：key 区分城市与方向，同一请求命中�
   }
 });
 
+for (const reset of [false, true]) {
+  test(`HTTP 前台提醒：排除${reset ? "重设前的在途请求，避免漏报" : "创建前的缓存，避免误报"}`, async (t) => {
+    const start = Date.now();
+    let now = start + 2700;
+    t.mock.method(Date, "now", () => now);
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let calls = 0;
+    const client = {
+      async getLineDetail() {
+        if (++calls === 1) {
+          started.resolve();
+          if (reset) await release.promise;
+          return { buses: [{ order: reset ? 4 : 5 }] };
+        }
+        return { buses: [{ order: reset ? 5 : 6 }] };
+      }
+    } as unknown as ChelaileClient;
+    const ctx = await startApp({ client });
+    t.after(ctx.close);
+    const url = ctx.base + "/api/line/L/detail?cityId=241&targetOrder=5";
+    const page = fetch(url);
+    await started.promise;
+    if (!reset) await page;
+    const rule: WebReminder = {
+      id: "local-1", lineId: "L", lineName: "38", cityId: "241", direction: 0,
+      stationName: "A", nextStationName: "B", stationOrder: 5, advance: 0, kind: "board",
+      createdAt: start, expiresAt: start + 60_000, mode: "local", status: "active"
+    };
+    let rows: WebReminder[] = [
+      { ...rule, id: "local-2", kind: "alight", advance: 1 },
+      reset ? { ...rule, ruleSetAt: start + 5400 } : { ...rule, createdAt: start + 5400 }
+    ];
+    now = start + 15_000;
+    let requests = 0;
+    // 如果退化为等待旧请求，让测试能结束并报告错误的站序。
+    const timeout = setTimeout(release.resolve, 1000);
+    try {
+      await pollLocalReminders({
+        current: () => rows,
+        change: async (edit) => { rows = edit(rows); },
+        query: async (_, maxAgeMs) => {
+          requests++;
+          const res = await fetch(url + "&maxAgeMs=" + maxAgeMs);
+          return (await res.json()).data.buses;
+        }
+      });
+    } finally {
+      clearTimeout(timeout);
+      release.resolve();
+      await page;
+    }
+    assert.equal(rows[1].status, reset ? "fired" : "active");
+    assert.equal(!!rows[1].pendingAlert, reset);
+    assert.equal(requests, 1, "同组不同规则只查一次");
+    const hit = await fetch(url + "&maxAgeMs=9600");
+    const snapshot = await hit.json();
+    assert.equal(snapshot.cached, true);
+    assert.equal(snapshot.data.buses[0].order, reset ? 5 : 6);
+    assert.equal(calls, 2, "旧请求晚返回也不会覆盖新快照");
+  });
+}
+
 test("上游 HTTP 503 映射为 502，异常和访问日志均不含坐标、用户或查询参数", async (t) => {
   const { HttpError } = await import("../packages/protocol/src/http.ts");
   const logs: string[] = [];
@@ -368,6 +433,39 @@ test("上游 HTTP 503 映射为 502，异常和访问日志均不含坐标、用
 });
 
 for (const sameEndpoint of [false, true]) {
+  test(`订阅乱序：页面先创建新规则，迟到的 SW ${sameEndpoint ? "同端点换密钥" : "轮换端点"}仍迁移旧规则`, async (t) => {
+    const ctx = await startApp({});
+    t.after(ctx.close);
+    const { token } = await register(ctx.base);
+    const post = (path: string, body: unknown) => fetch(ctx.base + path, {
+      method: "POST", headers: { Authorization: "Bearer " + token }, body: JSON.stringify(body)
+    });
+    const old = { ...makeSubscription("a"), version: 11 };
+    const rotation = { ...makeSubscription(sameEndpoint ? "a" : "b"), version: 12 };
+    const latest = { ...rotation, version: 13 };
+    for (const [lineId, subscription] of [["1", old], ["2", latest]] as const) {
+      assert.equal((await post("/api/reminders", makePayload({ lineId, subscription }))).status, 201);
+    }
+    const refresh = async (oldEndpoint: string) => {
+      const res = await post("/api/push/refresh-subscription", { subscription: rotation, oldEndpoint });
+      assert.equal(res.status, 200);
+      return (await res.json()).data.updated;
+    };
+    await ctx.store.load();
+    assert.equal(await refresh(makeSubscription("other").endpoint), 0);
+    assert.equal(await refresh(old.endpoint), 1);
+    assert.equal(await refresh(old.endpoint), 0);
+    await ctx.store.load();
+    assert.deepEqual(ctx.store.reminders.map((r) => r.subscription), [latest, latest]);
+    await new ReminderEngine({
+      store: ctx.store, check: async () => [{ order: 5 }],
+      send: async (sub) => sub.keys.auth === latest.keys.auth
+        ? { ok: true, status: 201 } : { ok: false, status: 410, gone: true }
+    }).tick();
+    await ctx.store.load();
+    assert.deepEqual(ctx.store.reminders.map((r) => r.status), ["fired", "fired"]);
+  });
+
   test(`订阅乱序：SW ${sameEndpoint ? "同端点换密钥" : "轮换端点"}完成后，迟到的页面同步不能回滚订阅`, async (t) => {
     const ctx = await startApp({});
     t.after(ctx.close);

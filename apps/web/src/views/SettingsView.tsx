@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useStore, type GeoSource } from "../store.tsx";
+import { useStore, type GeoSource, type WebReminder } from "../store.tsx";
 import { CitySheet } from "../components/CitySheet.tsx";
 import {
   enablePushAndTest,
@@ -89,9 +89,9 @@ export function SettingsView() {
     setInstallTick((n) => n + 1);
   };
 
-  const onCancelReminder = async (id: string, active: boolean) => {
-    const ok = await cancelReminder(id);
-    if (ok) showToast(active ? "已取消提醒" : "已删除提醒");
+  const onCancelReminder = async (record: WebReminder) => {
+    const ok = await cancelReminder(record);
+    if (ok) showToast(record.status === "active" ? "已取消提醒" : "已删除提醒");
   };
 
   let pushTitle: string;
@@ -224,7 +224,7 @@ export function SettingsView() {
                   </div>
                   <button
                     className="reminder-action"
-                    onClick={() => void onCancelReminder(r.id, active)}
+                    onClick={() => void onCancelReminder(r)}
                   >
                     {active ? "取消" : "删除"}
                   </button>

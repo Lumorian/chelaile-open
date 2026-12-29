@@ -52,7 +52,7 @@ export function startAlertTimer(dismiss: () => void) {
 interface PollOptions {
   current: () => WebReminder[];
   change: (edit: (list: WebReminder[]) => WebReminder[]) => Promise<void>;
-  query: (record: WebReminder) => Promise<BusInfo[]>;
+  query: (record: WebReminder, maxAgeMs: number) => Promise<BusInfo[]>;
   notify?: (alert: ReminderAlert, active: () => boolean) => Promise<void>;
 }
 
@@ -111,8 +111,11 @@ export async function pollLocalReminders(
   await queue.run(current().filter((r) => r.status === "active" && r.mode === "local"),
     (r) => JSON.stringify([r.cityId, r.lineId, r.lineName, r.direction, r.stationName, r.nextStationName, r.stationOrder]),
     async (group) => {
+      // 同组只查一次，以最近重设的规则为准。传相对时长，避免依赖手机与服务器对时。
+      const since = Math.max(...group.map((r) => r.ruleSetAt ?? r.createdAt));
+      const maxAgeMs = Math.max(0, Date.now() - since);
       let result: Promise<BusInfo[]> | undefined;
-      await Promise.all(group.map((r) => check(r, () => result ??= query(r))));
+      await Promise.all(group.map((r) => check(r, () => result ??= query(r, maxAgeMs))));
     }
   );
 }

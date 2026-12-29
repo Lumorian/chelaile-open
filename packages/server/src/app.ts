@@ -359,6 +359,9 @@ async function handleApi(
   const lineDetail = path.match(/^\/api\/line\/([^/]+)\/detail$/);
   if (lineDetail) {
     const cityId = str(url, "cityId", "241");
+    const minStartedAt = url.searchParams.has("maxAgeMs")
+      ? deps.now() - Math.max(0, Math.min(routes.TTL.detail, num(url, "maxAgeMs")))
+      : undefined;
     const hasLat = url.searchParams.has("lat");
     const hasLng = url.searchParams.has("lng");
     let geo: { lat: number; lng: number } | undefined;
@@ -381,7 +384,7 @@ async function handleApi(
           lineNo: str(url, "lineNo", ""),
           targetOrder: str(url, "targetOrder", "0"),
           geo
-        }))
+        }, minStartedAt))
       }
     };
   }

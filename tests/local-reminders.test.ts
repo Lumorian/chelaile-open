@@ -315,3 +315,32 @@ test("后台提醒列表：迟到的响应不能覆盖创建、取消、更新�
   await beforeDemo([record]);
   assert.deepEqual(rows, []);
 });
+
+test("后台提醒列表：重设先提交、取消先返回，迟到的 201 不能恢复已删除的提醒", async () => {
+  const record: WebReminder = { ...local("A"), mode: "push", id: "server-A" };
+  const other = { ...record, id: "server-B", advance: 1 };
+  const history: WebReminder = { ...record, id: "history-B", advance: 1, status: "fired" };
+  let rows = [record, other, history];
+  const list = createServerReminderList((edit) => { rows = edit(rows); });
+  const reset = Promise.withResolvers<WebReminder>();
+  const unrelated = Promise.withResolvers<WebReminder>();
+  let refreshes = 0;
+  const reconcile = () => list.refresh(async () => {
+    refreshes++;
+    return [other];
+  });
+  const pending = list.write(record, () => reset.promise, list.upsert, reconcile);
+  const independent = list.write(other, () => unrelated.promise, list.upsert, reconcile);
+  await list.write(history, async () => 200, () => list.remove(history.id), reconcile);
+  await list.write(record, async () => 200, () => list.remove(record.id), reconcile);
+  assert.deepEqual(rows, [other]);
+  reset.resolve({ ...record, expiresAt: record.expiresAt + 5000 });
+  assert.equal(await pending, undefined);
+  assert.deepEqual(rows, [other]);
+  assert.equal(refreshes, 1);
+  const updated = { ...other, expiresAt: other.expiresAt + 1000 };
+  unrelated.resolve(updated);
+  await independent;
+  assert.deepEqual(rows, [updated]);
+  assert.equal(refreshes, 1);
+});

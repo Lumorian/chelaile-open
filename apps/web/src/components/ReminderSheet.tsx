@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useStore } from "../store.tsx";
+import { useStore, type WebReminder } from "../store.tsx";
 import { BellIcon } from "./Icons.tsx";
 import {
   getPushEnvironment,
@@ -59,6 +59,7 @@ export function ReminderSheet({ open, onClose, lineId, lineName, cityId, directi
         advance: option.advance,
         kind: option.kind
       });
+      if (!res) return;
       setResult(res);
       showToast(res.mode === "push" ? "已开启后台推送提醒" : "已开启本地提醒");
     } catch (err) {
@@ -70,9 +71,9 @@ export function ReminderSheet({ open, onClose, lineId, lineName, cityId, directi
     }
   };
 
-  const handleCancel = async (id: string) => {
-    setCancelingId(id);
-    const ok = await cancelReminder(id);
+  const handleCancel = async (record: WebReminder) => {
+    setCancelingId(record.id);
+    const ok = await cancelReminder(record);
     if (ok) showToast("已取消提醒");
     setCancelingId(null);
   };
@@ -151,8 +152,8 @@ export function ReminderSheet({ open, onClose, lineId, lineName, cityId, directi
                   </div>
                   <button
                     className="rr-action"
-                    disabled={cancelingId !== null}
-                    onClick={() => void handleCancel(r.id)}
+                    disabled={cancelingId !== null || (r.status === "active" && busyKey === `${r.kind}-${r.advance}`)}
+                    onClick={() => void handleCancel(r)}
                   >
                     {cancelingId === r.id ? "处理中" : r.status === "active" ? "取消" : "删除"}
                   </button>

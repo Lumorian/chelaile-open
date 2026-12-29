@@ -425,14 +425,18 @@ export class ReminderStore {
     now: number = Date.now()
   ): number {
     // 即使没有匹配的提醒也要记住已确认版本，防止迟到的创建请求绑定旧端点。
-    if (this.latestSubscription(clientId, subscription, now) !== subscription) return 0;
+    const latest = this.latestSubscription(clientId, subscription, now);
+    // 页面可能先用新订阅建了另一条规则。迟到的 SW 仍可迁移旧端点，
+    // 但只能使用已确认的最新版本，不能让过时的全量同步改写其他规则。
+    if (latest !== subscription && !oldEndpoint) return 0;
     let updated = 0;
     for (const r of this.reminders) {
       if (r.clientId !== clientId) continue;
       if (r.status !== "active" || r.expiresAt <= now) continue;
       if (oldEndpoint && r.subscription.endpoint !== oldEndpoint) continue;
-      if (!canReplaceSubscription(r.subscription, subscription)) continue;
-      r.subscription = subscription;
+      if (latest.version !== undefined && r.subscription.version === latest.version) continue;
+      if (!canReplaceSubscription(r.subscription, latest)) continue;
+      r.subscription = latest;
       updated += 1;
     }
     return updated;
