@@ -26,7 +26,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
-/** 线路详情：实时预测、发车时刻表、车辆位置、时间轴、本机历史到站、到站提醒。 */
+/** 线路详情：实时预测、车辆位置、时间轴、线路信息、发车时刻表、本机历史到站、到站提醒。 */
 public class LineScreen extends Screen {
     private final Models.Line line;
     private int targetOrder;
@@ -129,6 +129,15 @@ public class LineScreen extends Screen {
         root.addView(etaCard);
         root.addView(Ui.space(host, 10));
 
+        busesBox = Ui.card(host);
+        busesBox.setVisibility(View.GONE);
+        root.addView(busesBox);
+        root.addView(Ui.space(host, 10));
+
+        timelineBox = Ui.card(host);
+        root.addView(timelineBox);
+        root.addView(Ui.space(host, 10));
+
         summaryBox = Ui.card(host);
         summaryBox.setVisibility(View.GONE);
         root.addView(summaryBox);
@@ -137,15 +146,6 @@ public class LineScreen extends Screen {
         timetableBox = Ui.card(host);
         timetableBox.setVisibility(View.GONE);
         root.addView(timetableBox);
-        root.addView(Ui.space(host, 10));
-
-        busesBox = Ui.card(host);
-        busesBox.setVisibility(View.GONE);
-        root.addView(busesBox);
-        root.addView(Ui.space(host, 10));
-
-        timelineBox = Ui.card(host);
-        root.addView(timelineBox);
         root.addView(Ui.space(host, 10));
 
         historyBox = Ui.card(host);
