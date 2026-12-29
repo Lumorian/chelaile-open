@@ -26,7 +26,7 @@ function reconcile(prev: WebReminder[], next: WebReminder[]) {
 async function withWriteLock(write: () => void) {
   // 只串行化读改写，不持锁等待线路请求或系统通知。
   try {
-    if (navigator.locks) return await navigator.locks.request("chelaile.localReminders", write);
+    if (navigator.locks) return await navigator.locks.request("chelaile.localReminders", async () => write());
   } catch (err) {
     // 隐私模式可能同时禁用 Web Locks 与持久化存储。
     if (!(err instanceof DOMException && err.name === "SecurityError")) throw err;
@@ -92,7 +92,7 @@ export function createLocalReminderStore() {
       sync();
       return lists[mode];
     },
-    change(mode: LocalMode, edit: (list: WebReminder[]) => WebReminder[]) {
+    change(mode: LocalMode, edit: (list: WebReminder[]) => WebReminder[], requireStorage = false) {
       return withWriteLock(() => {
         sync();
         const prev = lists[mode];
@@ -104,6 +104,8 @@ export function createLocalReminderStore() {
           if (mode === "demo") rawDemo = raw;
           else rawReal = raw;
         } catch {
+          // 未保存升级 ID 时其他标签页无法撤销请求，不能继续发 POST。
+          if (requireStorage) throw new Error("无法保存提醒状态，请检查浏览器存储权限和空间");
           // 隐私模式或存储已满时保留本页的内存状态。
         }
         publish({ ...lists, [mode]: next });

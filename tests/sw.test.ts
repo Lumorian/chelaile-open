@@ -992,8 +992,54 @@ for (const applied of [false, true]) {
   });
 }
 
-test("页面更换 VAPID：不依赖 SW 轮换事件，迁移失败保留任务，重试后两条规则都投向新订阅", async (t) => {
-  const { ensurePushSubscription } = await import("../apps/web/src/push.ts");
+test("SW 重订阅失败保存旧端点，重试不发送空任务，后续轮换合并所有来源", async () => {
+  const source = await readFile(new URL("../apps/web/public/sw.js", import.meta.url), "utf8");
+  const listeners = new Map<string, (event: unknown) => void>();
+  const entries: Record<string, unknown> = {
+    clientAuth: { clientId: "client", token: "token" }, vapidPublicKey: "AQ",
+    pendingPushRefresh: { oldEndpoint: "A", waitingVersion: 10 }, pushVersion: 10
+  };
+  const sent: string[] = [];
+  const sandbox = {
+    indexedDB: fakeIndexedDb(entries), atob, Uint8Array,
+    fetch: async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      sent.push(body.oldEndpoint + "→" + body.subscription.endpoint);
+      return Response.json({ ok: true, data: { updated: 1 } });
+    },
+    self: {
+      addEventListener: (name: string, fn: (event: unknown) => void) => listeners.set(name, fn),
+      clients: { matchAll: async () => [] },
+      registration: {
+        pushManager: {
+          getSubscription: async () => null,
+          subscribe: async () => { throw new DOMException("暂时失败", "AbortError"); }
+        }
+      }
+    }
+  };
+  vm.runInNewContext(source, sandbox);
+  async function dispatch(name: string, event: object) {
+    const waits: Promise<unknown>[] = [];
+    listeners.get(name)!({ ...event, waitUntil: (p: Promise<unknown>) => waits.push(p) });
+    await Promise.all(waits);
+  }
+  await dispatch("pushsubscriptionchange", { oldSubscription: { endpoint: "B" } });
+  await dispatch("message", { data: { type: "RETRY_PUSH_REFRESH" } });
+  assert.deepEqual(sent, []);
+  const waiting = entries.pendingPushRefresh as { oldEndpoints: string[]; waitingVersion: number };
+  assert.deepEqual([...waiting.oldEndpoints], ["A", "B"]);
+  assert.ok(waiting.waitingVersion > 10);
+  await dispatch("pushsubscriptionchange", {
+    oldSubscription: { endpoint: "B" },
+    newSubscription: { endpoint: "C", toJSON: () => ({ keys: { auth: "auth", p256dh: "key" } }) }
+  });
+  assert.deepEqual(sent, ["A→C", "B→C"]);
+  assert.equal(entries.pendingPushRefresh, undefined);
+});
+
+async function verifyReplacement(t: import("node:test").TestContext, failure: string) {
+  const { ensurePushSubscription } = await import("../apps/web/src/push.ts?failure=" + failure);
   const { api } = await import("../apps/web/src/api.ts");
   const { ReminderStore, ReminderEngine } = await import("../packages/server/src/reminders.ts");
   const { mkdtemp, rm } = await import("node:fs/promises");
@@ -1010,14 +1056,28 @@ test("页面更换 VAPID：不依赖 SW 轮换事件，迁移失败保留任务�
     endpoint,
     options: { applicationServerKey: new Uint8Array([byte]).buffer },
     toJSON: () => ({ endpoint, keys: { p256dh: endpoint + "-key", auth: endpoint + "-auth" } }),
-    unsubscribe: async () => { unsubscribed++; return true; }
+    unsubscribe: async () => {
+      const task = entries.pendingPushRefresh as { oldEndpoint: string; subscription?: unknown };
+      assert.equal(task.oldEndpoint, endpoint);
+      assert.equal(task.subscription, undefined);
+      unsubscribed++;
+      current = null;
+      return true;
+    }
   });
-  let current = subscription("A", 1);
+  let current: ReturnType<typeof subscription> | null = subscription("A", 1);
+  let subscribeCalls = 0;
   const reg = Object.assign(new EventTarget(), {
     active: { postMessage: (message: unknown) => messages.push(message) },
     pushManager: {
       getSubscription: async () => current,
-      subscribe: async () => current = subscription("B", 2)
+      subscribe: async () => {
+        assert.equal(current, null);
+        if (++subscribeCalls === 1 && failure.includes("subscribe")) {
+          throw new DOMException("首次订阅失败", "AbortError");
+        }
+        return current = subscription("B", 2);
+      }
     }
   });
   const install = (target: object, name: string, value: unknown) => {
@@ -1038,7 +1098,7 @@ test("页面更换 VAPID：不依赖 SW 轮换事件，迁移失败保留任务�
   t.mock.method(api, "refreshSubscription", async (payload: Parameters<typeof api.refreshSubscription>[0]) => {
     assert.equal(payload.oldEndpoint, "A");
     assert.equal(payload.subscription.endpoint, "B");
-    if (++attempts === 1) throw new Error("offline");
+    if (++attempts === 1 && failure.includes("refresh")) throw new Error("offline");
     const updated = await store.commit((draft) => draft.updateSubscription("device", payload.subscription, payload.oldEndpoint));
     return { updated };
   });
@@ -1050,11 +1110,22 @@ test("页面更换 VAPID：不依赖 SW 轮换事件，迁移失败保留任务�
   await store.save();
   assert.equal(attempts, 0);
   key = "Ag";
-  await assert.rejects(ensurePushSubscription(), /offline/);
-  assert.ok(entries.pendingPushRefresh);
-  assert.deepEqual(messages, [{ type: "RETRY_PUSH_REFRESH" }]);
+  if (failure.includes("subscribe")) {
+    await assert.rejects(ensurePushSubscription(), { name: "AbortError" });
+    const waiting = entries.pendingPushRefresh as { oldEndpoint: string; subscription?: unknown };
+    assert.equal(waiting.oldEndpoint, "A");
+    assert.equal(waiting.subscription, undefined);
+    assert.equal(attempts, 0);
+    assert.deepEqual(messages, []);
+  }
+  if (failure.includes("refresh")) {
+    await assert.rejects(ensurePushSubscription(), /offline/);
+    assert.ok(entries.pendingPushRefresh);
+    assert.deepEqual(messages, [{ type: "RETRY_PUSH_REFRESH" }]);
+  }
   const next = await ensurePushSubscription();
-  assert.equal(attempts, 2);
+  assert.equal(subscribeCalls, failure.includes("subscribe") ? 2 : 1);
+  assert.equal(attempts, failure.includes("refresh") ? 2 : 1);
   assert.equal(unsubscribed, 1);
   assert.equal(entries.pendingPushRefresh, undefined);
   store.add({ ...rule, stationOrder: 6, subscription: next });
@@ -1067,4 +1138,9 @@ test("页面更换 VAPID：不依赖 SW 轮换事件，迁移失败保留任务�
   }).tick();
   assert.deepEqual(sent, ["B", "B"]);
   assert.deepEqual(store.reminders.map((r) => r.status), ["fired", "fired"]);
-});
+}
+
+for (const failure of ["subscribe", "refresh", "subscribe + refresh"]) {
+  test(`页面更换 VAPID：${failure} 首次失败，不依赖 SW 事件，重试后两条规则都投向新订阅`, (t) =>
+    verifyReplacement(t, failure));
+}

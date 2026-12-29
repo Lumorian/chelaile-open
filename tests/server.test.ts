@@ -8,11 +8,13 @@ import { mkdir, mkdtemp, rename, rm, rmdir } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { pollLocalReminders } from "../apps/web/src/lib/localReminders.ts";
+import { createLocalReminderStore } from "../apps/web/src/lib/localReminderStore.ts";
+import { ApiClientError } from "../apps/web/src/api.ts";
 import { createServerReminderList } from "../apps/web/src/lib/serverReminderList.ts";
 import type { WebReminder } from "../apps/web/src/store.tsx";
 import type { ChelaileClient } from "../packages/protocol/src/index.ts";
 import { createApp } from "../packages/server/src/app.ts";
-import { ReminderEngine, ReminderStore } from "../packages/server/src/reminders.ts";
+import { ReminderEngine, ReminderStore, validateReminderInput } from "../packages/server/src/reminders.ts";
 import { generateVapidKeys, toBase64Url } from "../packages/server/src/webpush.ts";
 import type { PushSendResult } from "../packages/server/src/webpush.ts";
 
@@ -609,7 +611,7 @@ for (const existing of [true, false]) {
   });
 }
 
-for (const action of ["创建", "删除", "重设", "轮换"]) {
+for (const action of ["创建", "删除", "重设", "轮换", "升级", "撤销升级"]) {
   test(`HTTP ${action}写盘失败不改变已提交状态，重启后可以重试`, async (t) => {
     const ctx = await startApp({});
     t.after(ctx.close);
@@ -617,11 +619,13 @@ for (const action of ["创建", "删除", "重设", "轮换"]) {
     const headers = { Authorization: "Bearer " + token };
     const post = (body: unknown, path = "/api/reminders") =>
       fetch(ctx.base + path, { method: "POST", headers, body: JSON.stringify(body) });
-    const payload = makePayload({ subscription: { ...makeSubscription("old"), version: 1 } });
-    if (action !== "创建") assert.equal((await post(payload)).status, 201);
+    const upgrade = action.includes("升级") ? await upgradeApi(ctx.base, token).prepareUpgrade() : undefined;
+    const payload = makePayload({ subscription: { ...makeSubscription("old"), version: 1 }, upgradeId: upgrade?.upgradeId });
+    if (action !== "创建" && action !== "升级") assert.equal((await post(payload)).status, 201);
     const before = structuredClone(ctx.store.reminders);
     const change = () => {
       if (action === "删除") return fetch(ctx.base + "/api/reminders/" + before[0].id, { method: "DELETE", headers });
+      if (action === "撤销升级") return fetch(ctx.base + "/api/reminder-upgrades/" + upgrade!.upgradeId, { method: "DELETE", headers });
       if (action === "轮换") return post({ subscription: { ...makeSubscription("new"), version: 2 } }, "/api/push/refresh-subscription");
       return post({ ...payload, stationName: "新站名" });
     };
@@ -646,12 +650,42 @@ for (const action of ["创建", "删除", "重设", "轮换"]) {
     const restored = new ReminderStore(file);
     await restored.load();
     assert.deepEqual(restored.reminders, before);
-    assert.equal((await change()).status, ["删除", "轮换"].includes(action) ? 200 : 201);
+    assert.equal((await change()).status, ["删除", "轮换", "撤销升级"].includes(action) ? 200 : 201);
     await ctx.store.load();
-    if (action === "删除") assert.equal(ctx.store.reminders.length, 0);
+    if (action === "删除" || action === "撤销升级") assert.equal(ctx.store.reminders.length, 0);
     else if (action === "轮换") assert.equal(ctx.store.reminders[0].subscription.version, 2);
     else assert.equal(ctx.store.reminders[0].stationName, "新站名");
   });
+}
+
+function sharedLocalStorage(t: import("node:test").TestContext, initial: WebReminder[]) {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const data = new Map([["chelaile.localReminders", JSON.stringify(initial)]]);
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: { getItem: (k: string) => data.get(k) ?? null, setItem: (k: string, v: string) => data.set(k, v) }
+  });
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, "localStorage", original);
+    else Reflect.deleteProperty(globalThis, "localStorage");
+  });
+}
+
+function upgradeApi(base: string, token: string) {
+  const headers = { Authorization: "Bearer " + token };
+  const url = base + "/api/reminder-upgrades";
+  return {
+    async prepareUpgrade(): Promise<{ clientId: string; upgradeId: string }> {
+      const res = await fetch(url, { method: "POST", headers });
+      assert.equal(res.status, 201);
+      return (await res.json()).data;
+    },
+    async cancelUpgrade(id: string): Promise<{ clientId: string; removedId?: string }> {
+      const res = await fetch(url + "/" + id, { method: "DELETE", headers });
+      assert.equal(res.status, 200);
+      return (await res.json()).data;
+    }
+  };
 }
 
 for (const upgrade of [false, true]) {
@@ -662,49 +696,58 @@ for (const upgrade of [false, true]) {
     const headers = { Authorization: "Bearer " + token };
     const url = ctx.base + "/api/reminders";
     const payload = makePayload();
-    const post = async (expectedId?: string): Promise<WebReminder> => {
-      const response = await fetch(url, { method: "POST", headers, body: JSON.stringify({ ...payload, expectedId }) });
+    const post = async (expectedId?: string, upgradeId?: string): Promise<WebReminder> => {
+      const response = await fetch(url, { method: "POST", headers, body: JSON.stringify({ ...payload, expectedId, upgradeId }) });
       assert.equal(response.status, 201);
       return { ...(await response.json()).data.reminder, mode: "push" };
     };
     const record = upgrade
-      ? { ...payload, id: "local-A", mode: "local", status: "active" } as WebReminder
+      ? { ...payload, id: "local-A", createdAt: Date.now(), expiresAt: Date.now() + 60_000, mode: "local", status: "active" } as WebReminder
       : await post();
     let rows: WebReminder[] = [];
-    let local = upgrade;
-    const list = createServerReminderList((next) => { rows = next; });
+    sharedLocalStorage(t, upgrade ? [record] : []);
+    const local = createLocalReminderStore();
+    const deleted: string[] = [];
+    const upgrades = upgradeApi(ctx.base, token);
+    const list = createServerReminderList((next) => { rows = next; }, local, {
+      ...upgrades,
+      async cancelUpgrade(id) {
+        const result = await upgrades.cancelUpgrade(id);
+        assert.ok(result.removedId);
+        deleted.push(result.removedId);
+        return result;
+      }
+    });
     const first = Promise.withResolvers<WebReminder[]>();
     const opening = list.refresh(() => first.promise);
     const entered = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     let called = false;
-    const create = list.create(record, assert.fail, (save) => save(async (expectedId) => {
+    const create = list.create(record, assert.fail, (save) => save(async (expectedId, upgradeId) => {
       called = true;
       entered.resolve();
       assert.equal(expectedId, upgrade ? undefined : record.id);
       await release.promise;
-      const result = await post(expectedId);
-      local = false;
-      return result;
+      assert.equal(!!upgradeId, upgrade);
+      return post(expectedId, upgradeId);
     }));
     const response = await fetch(url, { headers });
     assert.equal(called, false);
     first.resolve((await response.json()).data.reminders);
     await opening;
     await entered.promise;
-    const deleted: string[] = [];
     const cancel = list.cancel(record, async (id) => {
       deleted.push(id);
       assert.equal((await fetch(url + "/" + id, { method: "DELETE", headers })).status, 200);
-    }, async () => { local = false; });
+    });
     await new Promise<void>((resolve) => setImmediate(resolve));
     assert.deepEqual(deleted, []);
-    assert.equal(local, upgrade);
+    assert.equal(local.current("real").length, Number(upgrade));
     release.resolve();
     await create;
     assert.equal(await cancel, true);
     assert.equal(deleted.length, 1);
-    assert.equal(local, false);
+    assert.deepEqual(local.current("real"), []);
     assert.deepEqual(rows, []);
     await ctx.store.load();
     assert.deepEqual(ctx.store.reminders, []);
@@ -716,3 +759,144 @@ for (const upgrade of [false, true]) {
     assert.equal(sent, 0);
   });
 }
+
+for (const scenario of ["201 丢失后同页取消", "201 丢失后重开页面取消", "跨页先取消后提交", "跨页先提交后取消，201 迟到"]) {
+  test(`HTTP 本地升级：${scenario}，重新加载后没有记录且投递 0 次`, async (t) => {
+    const ctx = await startApp({});
+    t.after(ctx.close);
+    const { token } = await register(ctx.base);
+    const headers = { Authorization: "Bearer " + token };
+    const upgrades = upgradeApi(ctx.base, token);
+    const payload = makePayload();
+    const source = {
+      ...payload, id: "local-A", ruleVersion: "v1", mode: "local", status: "active",
+      createdAt: Date.now(), expiresAt: Date.now() + 60_000
+    } as WebReminder;
+    sharedLocalStorage(t, [source]);
+    const open = () => {
+      const local = createLocalReminderStore();
+      let rows: WebReminder[] = [];
+      const list = createServerReminderList((next) => { rows = next; }, local, upgrades);
+      return { list, local, rows: () => rows };
+    };
+    const a = open(), b = open();
+    const url = ctx.base + "/api/reminders";
+    const load = async () => (await (await fetch(url, { headers })).json()).data.reminders;
+    const held = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const pause = () => { held.resolve(); return release.promise; };
+    const before = scenario === "跨页先取消后提交";
+    const lost = scenario.startsWith("201 丢失");
+    const create = a.list.create(source, load, (save) => save(async (expectedId, upgradeId) => {
+      assert.ok(upgradeId);
+      assert.equal(b.local.current("real")[0].pendingUpgrade?.upgradeId, upgradeId);
+      if (before) await pause();
+      const response = await fetch(url, { method: "POST", headers, body: JSON.stringify({ ...payload, expectedId, upgradeId }) });
+      assert.equal(response.status, before ? 409 : 201);
+      const json = await response.json();
+      if (!response.ok) throw new ApiClientError(json.error, response.status);
+      if (lost) throw new TypeError("响应丢失");
+      await pause();
+      return { ...json.data.reminder, mode: "push" };
+    }));
+    if (lost) {
+      await assert.rejects(create, /响应丢失/); // 等待原页面写队列清空后再取消
+      await ctx.store.load();
+      assert.equal(ctx.store.reminders.length, 1);
+    } else {
+      await held.promise;
+      assert.equal(ctx.store.reminders.length, before ? 0 : 1);
+    }
+    const cancelFrom = scenario.includes("同页") ? a : lost ? open() : b;
+    // 使用其它页面尚未收到 storage 通知时看到的旧行。
+    assert.equal(await cancelFrom.list.cancel(source, assert.fail), true);
+    assert.deepEqual(open().local.current("real"), []);
+    assert.deepEqual(ctx.store.reminders, []);
+    release.resolve();
+    if (before) await assert.rejects(create, /已取消/);
+    else if (!lost) assert.equal(await create, undefined);
+    assert.deepEqual(a.rows(), []);
+    assert.deepEqual(open().local.current("real"), []);
+    const restored = new ReminderStore(ctx.store.filePath);
+    await restored.load();
+    assert.deepEqual(restored.reminders, []);
+    let sends = 0;
+    await new ReminderEngine({
+      store: restored, check: async () => [{ order: 5 }],
+      send: async () => { sends++; return { ok: true, status: 201 }; }
+    }).tick();
+    assert.equal(sends, 0);
+  });
+}
+
+test("HTTP 升级 ID 绑定客户端，重试不重复创建，旧操作不能删除或覆盖新版本", async (t) => {
+  const ctx = await startApp({});
+  t.after(ctx.close);
+  const a = await register(ctx.base), b = await register(ctx.base);
+  const owner = upgradeApi(ctx.base, a.token);
+  const ticket = await owner.prepareUpgrade();
+  const payload = makePayload();
+  const post = (token: string, extra: object) => fetch(ctx.base + "/api/reminders", {
+    method: "POST", headers: { Authorization: "Bearer " + token }, body: JSON.stringify({ ...payload, ...extra })
+  });
+  assert.equal((await fetch(ctx.base + "/api/reminder-upgrades", { method: "POST" })).status, 401);
+  assert.equal((await fetch(ctx.base + "/api/reminder-upgrades/" + ticket.upgradeId, { method: "DELETE" })).status, 401);
+  assert.equal((await post(b.token, ticket)).status, 409);
+  await upgradeApi(ctx.base, b.token).cancelUpgrade(ticket.upgradeId);
+  assert.equal((await post(a.token, ticket)).status, 201);
+  const first = structuredClone(ctx.store.reminders[0]);
+  await ctx.store.load();
+  assert.equal((await post(a.token, { ...ticket, ttlMinutes: 120 })).status, 201);
+  assert.deepEqual(ctx.store.reminders, [first]);
+  assert.equal((await post(a.token, { ...ticket, stationOrder: 6 })).status, 409);
+  await upgradeApi(ctx.base, b.token).cancelUpgrade(ticket.upgradeId);
+  assert.deepEqual(ctx.store.reminders, [first]);
+  assert.equal((await post(a.token, { expectedId: first.id, stationName: "新站" })).status, 201);
+  assert.equal((await owner.cancelUpgrade(ticket.upgradeId)).removedId, undefined);
+  assert.equal((await post(a.token, ticket)).status, 409);
+  await ctx.store.load();
+  assert.equal(ctx.store.reminders.length, 1);
+  assert.equal(ctx.store.reminders[0].stationName, "新站");
+  const stale = await owner.prepareUpgrade();
+  assert.equal((await post(a.token, stale)).status, 409);
+  const deleted = await fetch(ctx.base + "/api/reminders/" + first.id, {
+    method: "DELETE", headers: { Authorization: "Bearer " + a.token }
+  });
+  assert.equal(deleted.status, 200);
+  assert.equal((await post(a.token, stale)).status, 409);
+  assert.deepEqual(ctx.store.reminders, []);
+});
+
+test("HTTP 升级：未提交的 ID 重启失效，已落盘的撤销可以在丢响应后重试", async (t) => {
+  const ctx = await startApp({});
+  t.after(ctx.close);
+  const { token } = await register(ctx.base);
+  const upgrades = upgradeApi(ctx.base, token);
+  const headers = { Authorization: "Bearer " + token };
+  const post = (upgradeId: string) => fetch(ctx.base + "/api/reminders", {
+    method: "POST", headers, body: JSON.stringify(makePayload({ upgradeId }))
+  });
+  const first = await upgrades.prepareUpgrade();
+  const other = await upgrades.prepareUpgrade();
+  assert.equal((await post(first.upgradeId)).status, 201);
+  const id = ctx.store.reminders[0].id;
+  await ctx.store.load();
+  assert.equal((await post(other.upgradeId)).status, 409);
+  assert.equal((await upgrades.cancelUpgrade(first.upgradeId)).removedId, id);
+  await ctx.store.load();
+  assert.equal((await upgrades.cancelUpgrade(first.upgradeId)).removedId, undefined);
+  assert.equal((await post(first.upgradeId)).status, 409);
+  assert.equal((await post(other.upgradeId)).status, 409);
+  assert.deepEqual(ctx.store.reminders, []);
+});
+
+test("待升级 ID 有数量和时间上限，过期后不会占满容量或获准新建", () => {
+  const store = new ReminderStore("unused.json", { maxTotalRecords: 1 });
+  const now = Date.now();
+  const first = store.prepareUpgrade("device", now);
+  assert.throws(() => store.prepareUpgrade("other", now + 119_999), /已达上限/);
+  const payload = makePayload({ clientId: "device", upgradeId: first });
+  assert.throws(() => store.add(validateReminderInput(payload), now + 120_000), /已取消或升级状态/);
+  assert.notEqual(store.prepareUpgrade("other", now + 120_000), first);
+  assert.deepEqual(store.reminders, []);
+});

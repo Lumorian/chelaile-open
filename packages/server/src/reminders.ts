@@ -25,6 +25,8 @@ export type ReminderStatus = "active" | "fired" | "expired" | "error";
 
 export interface ReminderRecord {
   id: string;
+  /** 仅对应本次本地升级，重设同一规则后旧操作不能再删除它。 */
+  upgradeId?: string;
   clientId: string;
   subscription: PushSubscriptionRecord;
   lineId: string;
@@ -49,6 +51,7 @@ export interface ReminderRecord {
 
 export interface ReminderInput {
   expectedId?: string;
+  upgradeId?: string;
   clientId: string;
   subscription: PushSubscriptionRecord;
   lineId: string;
@@ -156,6 +159,7 @@ export function validateReminderInput(value: unknown, options: { clientId?: stri
   const advance = asInt(raw.advance, "advance", advanceMin, Math.min(20, stationOrder));
   return {
     expectedId: raw.expectedId === undefined ? undefined : asString(raw.expectedId, "expectedId", 100),
+    upgradeId: raw.upgradeId === undefined ? undefined : asString(raw.upgradeId, "upgradeId", 100),
     clientId: options.clientId !== undefined ? asString(options.clientId, "clientId", 100) : asString(raw.clientId, "clientId", 100),
     subscription,
     lineId: asString(raw.lineId, "lineId", 100),
@@ -190,6 +194,7 @@ interface ClientSubscription {
 }
 
 const SUBSCRIPTION_RETENTION_MS = 24 * 3600 * 1000;
+const UPGRADE_TTL_MS = 120_000;
 
 export class ReminderStore {
   readonly filePath: string;
@@ -197,6 +202,7 @@ export class ReminderStore {
   readonly maxTotalRecords: number;
   reminders: ReminderRecord[] = [];
   private subscriptions = new Map<string, ClientSubscription>();
+  private upgrades = new Map<string, { clientId: string; expiresAt: number }>();
   private writeChain: Promise<void> = Promise.resolve();
   private queuedWrite?: Promise<void>;
 
@@ -209,6 +215,7 @@ export class ReminderStore {
   }
 
   async load(): Promise<void> {
+    this.upgrades.clear();
     try {
       const text = await readFile(this.filePath, "utf8");
       const parsed = JSON.parse(text) as { reminders?: ReminderRecord[]; subscriptions?: Record<string, ClientSubscription> };
@@ -260,7 +267,14 @@ export class ReminderStore {
       if (edit) {
         draft.reminders = originals.map((r) => ({ ...r }));
         draft.subscriptions = new Map(this.subscriptions);
-        if (!edit(draft)) return;
+        draft.upgrades = new Map(this.upgrades);
+        try {
+          if (!edit(draft)) return;
+        } catch (err) {
+          // 冲突时立即撤销这次升级的授权，不影响其他操作。写盘失败则保留授权以便重试。
+          if (err instanceof ReminderConflictError) this.upgrades = draft.upgrades;
+          throw err;
+        }
       }
       await draft.writeSnapshot();
       if (edit) this.publish(draft, originals, subscriptions);
@@ -301,7 +315,11 @@ export class ReminderStore {
     }
     this.reminders = draft.reminders.map((r) => {
       const current = live.get(r.id);
-      if (!current || current.ruleVersion !== r.ruleVersion) return r;
+      if (!current || current.ruleVersion !== r.ruleVersion) {
+        // 落盘后才消费升级 ID，写入失败可重试。不能覆盖写盘期间其他页面新领的 ID。
+        if (r.upgradeId) this.upgrades.delete(r.upgradeId);
+        return r;
+      }
       current.subscription = r.subscription;
       return current;
     });
@@ -335,6 +353,30 @@ export class ReminderStore {
     return next;
   }
 
+  // 仅为本地升级签发短期 ID。重启后未提交的 ID 自动失效，已提交的随提醒落盘。
+  prepareUpgrade(clientId: string, now: number = Date.now()): string {
+    let own = 0;
+    for (const [id, entry] of this.upgrades) {
+      if (entry.expiresAt <= now) this.upgrades.delete(id);
+      else if (entry.clientId === clientId) own++;
+    }
+    if (own >= MAX_ACTIVE_PER_CLIENT || this.upgrades.size >= this.maxTotalRecords) {
+      throw new ReminderValidationError("待升级提醒数量已达上限，请稍后再试");
+    }
+    const id = randomBytes(16).toString("hex");
+    this.upgrades.set(id, { clientId, expiresAt: now + UPGRADE_TTL_MS });
+    return id;
+  }
+
+  cancelUpgrade(id: string, clientId: string) {
+    // 先禁止后续提交。若已有写入在途，删除操作排在它之后，返回前必须确认已落盘。
+    if (this.upgrades.get(id)?.clientId === clientId) this.upgrades.delete(id);
+    return this.commit((draft) => {
+      const record = draft.reminders.find((r) => r.clientId === clientId && r.upgradeId === id);
+      return record && draft.remove(record.id, clientId) ? record.id : false;
+    });
+  }
+
   add(input: ReminderInput, now: number = Date.now()): ReminderRecord {
     // 同一设备对同一线路同一站同一规则的重复创建视为"更新"，避免重复推送。
     const existing = this.reminders.find(
@@ -348,12 +390,23 @@ export class ReminderStore {
         r.kind === input.kind &&
         r.advance === input.advance
     );
+    if (input.upgradeId) {
+      // 201 丢失后重试只能取回原结果，不能延长有效期或再次激活。
+      if (existing?.upgradeId === input.upgradeId && existing.expiresAt > now) return existing;
+      const entry = this.upgrades.get(input.upgradeId);
+      if (!entry || entry.clientId !== input.clientId || entry.expiresAt <= now) {
+        throw new ReminderConflictError("本地提醒已取消或升级状态已改变，请确认后重新设置");
+      }
+      this.upgrades.delete(input.upgradeId);
+    }
     // 在写队列内确认重设目标。期间若被删除或换成同规则的新记录，不能再创建或覆盖。
-    if (input.expectedId !== undefined &&
-        (!existing || existing.id !== input.expectedId || existing.expiresAt <= now)) {
+    const invalidTarget = input.expectedId !== undefined &&
+      (!existing || existing.id !== input.expectedId || existing.expiresAt <= now);
+    if (invalidTarget || (input.upgradeId && existing && !input.expectedId)) {
       throw new ReminderConflictError("原提醒已取消或失效，请确认后重新设置");
     }
     if (existing) {
+      existing.upgradeId = input.upgradeId;
       existing.ruleVersion = (existing.ruleVersion ?? 0) + 1;
       existing.subscription = this.latestSubscription(input.clientId, input.subscription, now);
       existing.lineName = input.lineName;
@@ -395,6 +448,7 @@ export class ReminderStore {
     }
     const record: ReminderRecord = {
       id: randomBytes(9).toString("hex"),
+      ...(input.upgradeId && { upgradeId: input.upgradeId }),
       clientId: input.clientId,
       subscription: this.latestSubscription(input.clientId, input.subscription, now),
       lineId: input.lineId,

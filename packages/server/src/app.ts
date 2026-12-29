@@ -144,7 +144,7 @@ function publicReminder(r: ReminderRecord) {
     "提醒已过期"
   ]);
   const safeError = lastError && PUBLIC_ERRORS.has(lastError) ? lastError : lastError ? "提醒状态异常" : undefined;
-  return { id, lineId, lineName, cityId, direction, stationName, nextStationName, stationOrder, advance, kind, createdAt, expiresAt, status, lastCheckedAt, lastAttemptAt, lastError: safeError, firedAt };
+  return { id, upgradeId: r.upgradeId, lineId, lineName, cityId, direction, stationName, nextStationName, stationOrder, advance, kind, createdAt, expiresAt, status, lastCheckedAt, lastAttemptAt, lastError: safeError, firedAt };
 }
 
 function safeDecode(value: string): string {
@@ -290,6 +290,25 @@ async function handleApi(
     return { status: 200, body: { ok: true, data: { updated } } };
   }
 
+  if (path === "/api/reminder-upgrades") {
+    if (method !== "POST") return methodNotAllowed();
+    const token = bearerToken(req);
+    const clientId = token ? verifyClientToken(token, deps.authSecret, deps.now()) : null;
+    if (!clientId) return unauthorized();
+    const upgradeId = deps.store.prepareUpgrade(clientId, deps.now());
+    return { status: 201, body: { ok: true, data: { clientId, upgradeId } } };
+  }
+
+  const upgradePath = path.match(/^\/api\/reminder-upgrades\/([0-9a-f]{32})$/);
+  if (upgradePath) {
+    if (method !== "DELETE") return methodNotAllowed();
+    const token = bearerToken(req);
+    const clientId = token ? verifyClientToken(token, deps.authSecret, deps.now()) : null;
+    if (!clientId) return unauthorized();
+    const removed = await deps.store.cancelUpgrade(upgradePath[1], clientId);
+    return { status: 200, body: { ok: true, data: { clientId, removedId: removed || undefined } } };
+  }
+
   if (path === "/api/reminders") {
     if (isGet) {
       const token = bearerToken(req);
@@ -407,6 +426,7 @@ function isKnownApiPath(path: string): boolean {
     path === "/api/push/test" ||
     path === "/api/push/refresh-subscription" ||
     path === "/api/reminders" ||
+    path === "/api/reminder-upgrades" ||
     path === "/api/cities" ||
     path === "/api/locate" ||
     path === "/api/lines" ||
@@ -417,6 +437,7 @@ function isKnownApiPath(path: string): boolean {
   }
   return (
     /^\/api\/reminders\/[^/]+$/.test(path) ||
+    /^\/api\/reminder-upgrades\/[0-9a-f]{32}$/.test(path) ||
     /^\/api\/line\/[^/]+\/(route|detail)$/.test(path) ||
     /^\/api\/station\/[^/]+$/.test(path)
   );

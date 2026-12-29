@@ -316,6 +316,7 @@ export interface PushSubscriptionPayload {
 
 export interface ServerReminderPayload {
   id: string;
+  upgradeId?: string;
   lineId: string;
   lineName: string;
   cityId: string;
@@ -336,6 +337,7 @@ export interface ServerReminderPayload {
 
 export interface CreateReminderPayload {
   expectedId?: string;
+  upgradeId?: string;
   subscription: PushSubscriptionPayload;
   lineId: string;
   lineName: string;
@@ -364,6 +366,12 @@ export const api = {
 
   listReminders: () =>
     get<{ reminders: ServerReminderPayload[] }>("/api/reminders", {}, { auth: true }),
+
+  prepareUpgrade: () =>
+    post<{ clientId: string; upgradeId: string }>("/api/reminder-upgrades", {}, { auth: true }),
+
+  cancelUpgrade: (id: string) =>
+    del<{ clientId: string; removedId?: string }>("/api/reminder-upgrades/" + encodeURIComponent(id), {}, { auth: true }),
 
   createReminder: (payload: CreateReminderPayload) =>
     post<{ reminder: ServerReminderPayload }>("/api/reminders", payload, { auth: true }),

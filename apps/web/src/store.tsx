@@ -37,6 +37,8 @@ export interface WebReminder {
   /** 本地提醒重设时更新，轮询写入检查结果时不变。 */
   ruleVersion?: string;
   ruleSetAt?: number;
+  pendingUpgrade?: { clientId: string; upgradeId: string };
+  upgradeId?: string;
   lineId: string;
   lineName: string;
   cityId: string;
@@ -245,6 +247,7 @@ function initialPage(): Page {
 function mapServerReminder(r: ServerReminderPayload): WebReminder {
   return {
     id: r.id,
+    upgradeId: r.upgradeId,
     lineId: r.lineId,
     lineName: r.lineName,
     cityId: r.cityId,
@@ -329,7 +332,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [localStore] = useState(createLocalReminderStore);
   const localLists = useSyncExternalStore(localStore.subscribe, localStore.snapshot);
   const [serverReminders, setServerReminders] = useState<WebReminder[]>([]);
-  const [serverList] = useState(() => createServerReminderList(setServerReminders));
+  const [serverList] = useState(() => createServerReminderList(setServerReminders, localStore));
   const reminderAlert = firstAlert(localLists[mode]);
   const [keepAwake, setKeepAwakeState] = useState<boolean>(() => readJson<boolean>(LS.keepAwake, false));
   const demoModeRef = useRef(demoMode);
@@ -477,6 +480,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     return changeLocal((prev) => {
       const index = prev.findIndex((r) => r.status === "active" && ruleKey(r) === ruleKey(record));
       if (index < 0) return [...prev, record].slice(-50);
+      if (prev[index].pendingUpgrade) throw new Error("后台提醒状态尚未确认，请联网后重试或取消");
       const next = prev.slice();
       next[index] = { ...record, id: prev[index].id, createdAt: prev[index].createdAt };
       return next;
@@ -526,12 +530,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         if (env.supported) {
           try {
             const subscription = await ensurePushSubscription();
-            const mapped = await save(async (expectedId) => {
-              const response = await api.createReminder({ ...input, expectedId, subscription, direction, ttlMinutes });
+            const mapped = await save(async (expectedId, upgradeId) => {
+              const response = await api.createReminder({ ...input, expectedId, upgradeId, subscription, direction, ttlMinutes });
               return mapServerReminder(response.reminder);
             });
             if (!mapped) return null;
-            await changeLocal((prev) => prev.filter((r) => !(r.status === "active" && ruleKey(r) === ruleKey(mapped))));
             return {
               mode: "push" as const,
               message: "已开启后台提醒：服务端每 15 秒检查一次，应用退到后台也会推送"
@@ -553,17 +556,16 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       });
       return result ?? null;
     },
-    [demoMode, upsertLocal, changeLocal, serverList, refreshReminders]
+    [demoMode, upsertLocal, serverList, refreshReminders]
   );
 
   const cancelReminder = useCallback(
     async (record: WebReminder): Promise<boolean> => {
-      const removeLocal = () => changeLocal((prev) => prev.filter((r) => r.id !== record.id));
       if (demoMode) {
-        await removeLocal();
+        await changeLocal((prev) => prev.filter((r) => r.id !== record.id));
         return true;
       }
-      return !!(await serverList.cancel(record, api.deleteReminder, removeLocal));
+      return !!(await serverList.cancel(record, api.deleteReminder));
     },
     [demoMode, changeLocal, serverList]
   );

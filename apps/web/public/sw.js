@@ -257,6 +257,15 @@ function previousEndpoints(pending) {
   return pending.oldEndpoints ?? (pending.oldEndpoint ? [pending.oldEndpoint] : []);
 }
 
+function migrationSources(pending, oldEndpoint) {
+  if (!oldEndpoint) return {};
+  if (!pending) return { oldEndpoint };
+  const previous = previousEndpoints(pending);
+  if (!previous.length) return {};
+  // 页面或 SW 退订后首次 subscribe 可能失败，任务此时只有旧端点。
+  return { oldEndpoints: [...new Set([...previous, pending.subscription?.endpoint, oldEndpoint].filter(Boolean))] };
+}
+
 function samePending(a, b) {
   return sameSubscription(a?.subscription, b?.subscription) &&
     a.subscription.version === b.subscription.version &&
@@ -267,7 +276,8 @@ function samePending(a, b) {
 async function editPendingRefresh(edit) {
   const db = await openPwaDb();
   try {
-    await new Promise((resolve, reject) => {
+    return await new Promise((resolve, reject) => {
+      let version;
       const tx = db.transaction(PWA_STORE, "readwrite");
       const store = tx.objectStore(PWA_STORE);
       const request = store.get(PENDING_REFRESH_KEY);
@@ -278,15 +288,22 @@ async function editPendingRefresh(edit) {
           store.delete(PENDING_REFRESH_KEY);
           return;
         }
+        if (next.subscription?.version) {
+          // 补全退订前已取号的任务，不让迟到的 subscribe 结果获得更新的版本。
+          store.put(next, PENDING_REFRESH_KEY);
+          return;
+        }
         // 与页面 nextPushVersion 共用计数器。轮换与待同步快照原子保存，重试沿用原版本。
         const counter = store.get("pushVersion");
         counter.onsuccess = () => {
-          const version = Math.max(Date.now(), (counter.result ?? 0) + 1);
+          version = Math.max(Date.now(), (counter.result ?? 0) + 1);
           store.put(version, "pushVersion");
-          store.put({ ...next, subscription: { ...next.subscription, version } }, PENDING_REFRESH_KEY);
+          store.put(next.subscription
+            ? { ...next, subscription: { ...next.subscription, version } }
+            : { ...next, waitingVersion: version }, PENDING_REFRESH_KEY);
         };
       };
-      tx.oncomplete = () => resolve();
+      tx.oncomplete = () => resolve(version);
       tx.onerror = tx.onabort = () => reject(tx.error || new Error("更新待同步订阅失败"));
     });
   } finally {
@@ -441,6 +458,7 @@ async function syncPendingRefresh() {
 async function handlePushSubscriptionChange(event) {
   const oldEndpoint = event.oldSubscription && event.oldSubscription.endpoint;
   let newSubscription = event.newSubscription || null;
+  let waitingVersion;
   const clientAuth = await kvGet("clientAuth");
   const vapidPublicKey = await kvGet("vapidPublicKey");
   if (
@@ -460,6 +478,7 @@ async function handlePushSubscriptionChange(event) {
     if (existing && (!oldEndpoint || existing.endpoint !== oldEndpoint)) {
       newSubscription = existing;
     } else {
+      waitingVersion = await editPendingRefresh((pending) => migrationSources(pending, oldEndpoint));
       if (existing) {
         try {
           await existing.unsubscribe();
@@ -482,12 +501,9 @@ async function handlePushSubscriptionChange(event) {
 
   const subscription = { endpoint, keys: { p256dh, auth: authKey } };
   await editPendingRefresh((pending) => {
-    if (!oldEndpoint) return { subscription };
-    if (!pending?.subscription) return { subscription, oldEndpoint };
-    const previous = previousEndpoints(pending);
-    if (!previous.length) return { subscription };
-    const oldEndpoints = [...new Set([...previous, pending.subscription.endpoint, oldEndpoint])];
-    return { subscription, oldEndpoints };
+    if (waitingVersion && pending?.waitingVersion !== waitingVersion) return pending;
+    if (waitingVersion) subscription.version = waitingVersion;
+    return { ...migrationSources(pending, oldEndpoint), subscription };
   });
   const synced = await retryPendingRefresh();
   await notifyClients({ type: "pushsubscriptionchange", synced });

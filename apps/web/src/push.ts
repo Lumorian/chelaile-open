@@ -6,7 +6,7 @@
  * - 提醒规则与状态的文案
  */
 import { api, ensureClientAuth, type ClientAuth, type PushSubscriptionPayload, type ServerReminderPayload } from "./api.ts";
-import { kvGet, kvSet, kvUpdate, nextPushVersion } from "./pwaDb.ts";
+import { kvSet, kvUpdate, nextPushVersion } from "./pwaDb.ts";
 import type { ReminderKind } from "../../../packages/protocol/src/index.ts";
 
 /** 环境/权限类的推送不可用；与网络、服务端请求失败区分开，后者不应降级为本地提醒。 */
@@ -156,7 +156,9 @@ function subscriptionToPayload(subscription: PushSubscription): PushSubscription
 const PENDING_REFRESH_KEY = "pendingPushRefresh";
 
 interface PendingRefresh {
-  subscription: PushSubscriptionPayload;
+  /** 退订前先写旧端点。新订阅尚未取得时，SW 不应发出同步请求。 */
+  waitingVersion?: number;
+  subscription?: PushSubscriptionPayload;
   oldEndpoint?: string;
   oldEndpoints?: string[];
 }
@@ -165,33 +167,59 @@ function previousEndpoints(pending: PendingRefresh) {
   return pending.oldEndpoints ?? (pending.oldEndpoint ? [pending.oldEndpoint] : []);
 }
 
+function pendingVersion(pending: PendingRefresh) {
+  return pending.waitingVersion ?? pending.subscription?.version ?? 0;
+}
+
+// A→B 的同步可能已提交但丢失响应。再次换钥时，A 和 B 都要迁移到 C。
+function migrationSources(pending: PendingRefresh | undefined, endpoint?: string) {
+  if (!pending) return { oldEndpoint: endpoint };
+  const previous = previousEndpoints(pending);
+  if (!previous.length) return {}; // 沿用按客户端同步全部规则的任务
+  const sources = new Set(previous);
+  if (pending.subscription) sources.add(pending.subscription.endpoint);
+  if (endpoint) sources.add(endpoint);
+  return { oldEndpoints: [...sources] };
+}
+
 function matchesPending(pending: PendingRefresh | undefined, subscription: PushSubscriptionPayload) {
   const saved = pending?.subscription;
   return saved?.endpoint === subscription.endpoint && saved.keys.p256dh === subscription.keys.p256dh &&
     saved.keys.auth === subscription.keys.auth && (saved.version ?? 0) <= (subscription.version ?? 0);
 }
 
-// 主动 unsubscribe 不保证触发 pushsubscriptionchange。先保存任务，再迁移旧规则，失败后 SW 或下次创建可重试。
-async function syncReplacement(subscription: PushSubscriptionPayload, oldEndpoint?: string) {
-  let pending: PendingRefresh | undefined;
-  if (oldEndpoint) {
-    pending = await kvUpdate<PendingRefresh>(PENDING_REFRESH_KEY, (prev) => {
-      if (!prev) return { subscription, oldEndpoint };
-      if ((prev.subscription.version ?? 0) > (subscription.version ?? 0)) return prev;
-      const previous = previousEndpoints(prev);
-      if (!previous.length) return { subscription };
-      const oldEndpoints = [...new Set([...previous, prev.subscription.endpoint, oldEndpoint])];
-      return { subscription, oldEndpoints };
-    }).catch(() => ({ subscription, oldEndpoint }));
-  } else {
-    pending = await kvGet<PendingRefresh>(PENDING_REFRESH_KEY).catch(() => undefined);
-  }
+async function stageReplacement(oldEndpoint: string, version: number | undefined) {
+  if (!version) throw new Error("无法保存旧订阅，请检查浏览器存储权限后重试");
+  const pending = await kvUpdate<PendingRefresh>(PENDING_REFRESH_KEY, (prev) => {
+    if (prev && pendingVersion(prev) > version) return prev;
+    return { waitingVersion: version, ...migrationSources(prev, oldEndpoint) };
+  });
+  if (pending?.waitingVersion !== version) throw new Error("推送订阅正在更新，请重试");
+}
+
+async function syncReplacement(subscription: PushSubscriptionPayload, reg: ServiceWorkerRegistration) {
+  const version = subscription.version;
+  if (!version) return;
+  let ready = false;
+  const pending = await kvUpdate<PendingRefresh>(PENDING_REFRESH_KEY, (prev) => {
+    if (!prev || pendingVersion(prev) > version || matchesPending(prev, subscription)) return prev;
+    ready = true;
+    return { subscription, ...migrationSources(prev) };
+  });
   if (!pending || !matchesPending(pending, subscription)) return;
   const endpoints = previousEndpoints(pending);
-  for (const endpoint of endpoints.length ? endpoints : [undefined]) {
-    await api.refreshSubscription({ subscription, oldEndpoint: endpoint });
+  try {
+    for (const oldEndpoint of endpoints.length ? endpoints : [undefined]) {
+      await api.refreshSubscription({ subscription, oldEndpoint });
+    }
+  } catch (err) {
+    // 只在任务首次就绪时唤醒 SW，避免页面与 SW 在离线时互相触发重试。
+    if (ready) reg.active?.postMessage({ type: "RETRY_PUSH_REFRESH" });
+    throw err;
   }
-  await kvUpdate<PendingRefresh>(PENDING_REFRESH_KEY, (current) => matchesPending(current, subscription) ? undefined : current)
+  await kvUpdate<PendingRefresh>(PENDING_REFRESH_KEY, (current) =>
+    current && matchesPending(current, subscription) && pendingVersion(current) === pendingVersion(pending) &&
+    JSON.stringify(previousEndpoints(current)) === JSON.stringify(endpoints) ? undefined : current)
     .catch(() => undefined);
 }
 
@@ -223,7 +251,6 @@ export async function ensurePushSubscription(): Promise<PushSubscriptionPayload>
   }
   // 先取版本再读取订阅，避免旧快照在异步等待后拿到比新轮换更大的版本。
   const version = await nextPushVersion().catch(() => undefined);
-  let oldEndpoint: string | undefined;
   let subscription = await reg.pushManager.getSubscription();
   if (subscription) {
     const currentKey = subscription.options.applicationServerKey
@@ -231,12 +258,8 @@ export async function ensurePushSubscription(): Promise<PushSubscriptionPayload>
       : "";
     // 服务端 VAPID 密钥变了：旧订阅无法再推送，需要重新订阅
     if (currentKey && currentKey !== publicKey) {
-      oldEndpoint = subscription.endpoint;
-      try {
-        await subscription.unsubscribe();
-      } catch {
-        // ignore
-      }
+      await stageReplacement(subscription.endpoint, version);
+      await subscription.unsubscribe();
       subscription = null;
     }
   }
@@ -247,12 +270,7 @@ export async function ensurePushSubscription(): Promise<PushSubscriptionPayload>
     });
   }
   const payload = { ...subscriptionToPayload(subscription), version };
-  try {
-    await syncReplacement(payload, oldEndpoint);
-  } catch (err) {
-    if (oldEndpoint) reg.active?.postMessage({ type: "RETRY_PUSH_REFRESH" });
-    throw err;
-  }
+  await syncReplacement(payload, reg);
   return payload;
 }
 

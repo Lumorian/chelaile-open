@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { ApiClientError } from "../apps/web/src/api.ts";
 import { createServerReminderList } from "../apps/web/src/lib/serverReminderList.ts";
 import { createLocalReminderStore } from "../apps/web/src/lib/localReminderStore.ts";
 import { createLocalPollQueue, dismissAlert, firstAlert, pollLocalReminders, splitLocalReminders, startAlertTimer } from "../apps/web/src/lib/localReminders.ts";
@@ -289,7 +290,7 @@ test("前台跨轮：慢查询只占一个名额，同参数合并，其余线�
 test("后台提醒列表：迟到的响应不能覆盖创建、取消、更新的列表或模式切换", async () => {
   const record: WebReminder = { ...local("A"), mode: "push", id: "server-A" };
   let rows: WebReminder[] = [];
-  const list = createServerReminderList((next) => { rows = next; });
+  const list = createServerReminderList((next) => { rows = next; }, createLocalReminderStore());
   const delay = () => {
     const response = Promise.withResolvers<WebReminder[]>();
     const pending = list.refresh(() => response.promise);
@@ -321,7 +322,7 @@ test("后台提醒列表：重设已提交但 201 迟到，取消排队且不阻
   const other = { ...record, id: "server-B", advance: 1 };
   const history: WebReminder = { ...record, id: "history-B", advance: 1, status: "fired" };
   let rows = [record, other, history];
-  const list = createServerReminderList((next) => { rows = next; });
+  const list = createServerReminderList((next) => { rows = next; }, createLocalReminderStore());
   const reset = Promise.withResolvers<WebReminder>();
   const unrelated = Promise.withResolvers<WebReminder>();
   const load = async () => rows;
@@ -330,8 +331,8 @@ test("后台提醒列表：重设已提交但 201 迟到，取消排队且不阻
   const remove = async (id: string) => deleted.push(id);
   const pending = list.create(record, load, (save) => save(() => reset.promise));
   const independent = list.create(other, load, (save) => save(() => unrelated.promise));
-  const cancel = list.cancel(record, remove, assert.fail);
-  await list.cancel(history, remove, assert.fail);
+  const cancel = list.cancel(record, remove);
+  await list.cancel(history, remove);
   assert.deepEqual(deleted, [history.id]);
   reset.resolve({ ...record, expiresAt: record.expiresAt + 5000 });
   assert.equal(await pending, undefined);
@@ -346,7 +347,7 @@ test("后台提醒列表：重设已提交但 201 迟到，取消排队且不阻
 
 test("后台提醒列表：首次读取失败时不盲目创建，重试后使用原 ID", async () => {
   const record: WebReminder = { ...local("A"), mode: "push", id: "server-A" };
-  const list = createServerReminderList(() => {});
+  const list = createServerReminderList(() => {}, createLocalReminderStore());
   const offline = async () => { throw new Error("offline"); };
   await assert.rejects(list.create(record, offline, (save) => save(assert.fail)), /offline/);
   await list.create(record, async () => [record], (save) => save(async (id) => {
@@ -355,21 +356,122 @@ test("后台提醒列表：首次读取失败时不盲目创建，重试后使�
   }));
 });
 
-test("后台提醒列表：升级后删除失败保留后台记录，响应丢失时不报告取消成功", async () => {
+test("后台提醒列表：升级后删除失败保留后台记录，响应丢失且撤销失败时不报告取消成功", async (t) => {
   const record = local("A");
   const push = { ...record, mode: "push" as const, id: "server-A" };
   let rows: WebReminder[] = [];
-  const list = createServerReminderList((next) => { rows = next; });
+  const { open } = sharedTabs(t, [record]);
+  const list = createServerReminderList((next) => { rows = next; }, createLocalReminderStore(), {
+    prepareUpgrade: async () => ({ clientId: "client", upgradeId: "upgrade" }),
+    cancelUpgrade: async () => { throw new Error("撤销失败"); }
+  });
   const load = async () => [];
   await list.refresh(load);
   const fail = async () => { throw new Error("offline"); };
   const lost = list.create(record, load, (save) => save(fail));
-  const first = list.cancel(record, assert.fail, assert.fail);
+  const first = list.cancel(record, assert.fail);
   await assert.rejects(lost, /offline/);
-  await assert.rejects(first, /未能确认/);
+  await assert.rejects(first, /撤销失败/);
+  assert.equal(open().current()[0]?.pendingUpgrade?.upgradeId, "upgrade");
   const upgrade = list.create(record, load, (save) => save(async () => push));
-  const cancel = list.cancel(record, fail, assert.fail);
+  const cancel = list.cancel(record, assert.fail);
   await upgrade;
-  await assert.rejects(cancel, /offline/);
+  await assert.rejects(cancel, /撤销失败/);
   assert.deepEqual(rows, [push]);
+  assert.deepEqual(open().current(), []);
+});
+
+test("其他页面在升级准备期间离线取消或重设，不能提交旧版本、删除新版本", async (t) => {
+  const source = local("A");
+  const { open } = sharedTabs(t, [source]);
+  const ticket = Promise.withResolvers<{ clientId: string; upgradeId: string }>();
+  const started = Promise.withResolvers<void>();
+  const list = createServerReminderList(() => {}, createLocalReminderStore(), {
+    prepareUpgrade: () => { started.resolve(); return ticket.promise; },
+    cancelUpgrade: assert.fail
+  });
+  const create = list.create(source, async () => [], (save) => save(assert.fail));
+  await started.promise;
+  const other = createServerReminderList(assert.fail, createLocalReminderStore(), {
+    prepareUpgrade: assert.fail, cancelUpgrade: assert.fail
+  });
+  assert.equal(await other.cancel(source, assert.fail), true);
+  assert.deepEqual(open().current(), []);
+  const next = local("A");
+  await open().change(() => [next]);
+  ticket.resolve({ clientId: "device", upgradeId: "old" });
+  assert.equal(await create, undefined);
+  await assert.rejects(other.cancel(source, assert.fail), /提醒已变更/);
+  assert.deepEqual(open().current(), [next]);
+});
+
+test("升级 ID 写不进共享存储时不发出创建请求", async (t) => {
+  const source = local("A");
+  const { open } = sharedTabs(t, [source]);
+  const list = createServerReminderList(() => {}, createLocalReminderStore(), {
+    prepareUpgrade: async () => ({ clientId: "client", upgradeId: "upgrade" }),
+    cancelUpgrade: assert.fail
+  });
+  t.mock.method(localStorage, "setItem", () => { throw new Error("quota"); });
+  await assert.rejects(list.create(source, async () => [], (save) => save(assert.fail)), /无法保存/);
+  assert.deepEqual(open().current(), [source]);
+});
+
+test("跨页撤销已提交，409 先于撤销响应到达，确认成功后本地也不能再触发", async (t) => {
+  const source = local("A");
+  const { open, notifications } = sharedTabs(t, [source]);
+  const sent = Promise.withResolvers<void>();
+  const rejected = Promise.withResolvers<WebReminder>();
+  const revoked = Promise.withResolvers<void>();
+  const ack = Promise.withResolvers<void>();
+  const upgrades = {
+    prepareUpgrade: async () => ({ clientId: "client", upgradeId: "upgrade" }),
+    cancelUpgrade: async () => { revoked.resolve(); await ack.promise; return { clientId: "client" }; }
+  };
+  const a = createServerReminderList(() => {}, createLocalReminderStore(), upgrades);
+  const b = createServerReminderList(() => {}, createLocalReminderStore(), upgrades);
+  const create = a.create(source, async () => [], (save) => save(() => { sent.resolve(); return rejected.promise; }));
+  await sent.promise;
+  const cancel = b.cancel(source, assert.fail);
+  await revoked.promise;
+  rejected.reject(new ApiClientError("已取消", 409));
+  await assert.rejects(create, /已取消/);
+  ack.resolve();
+  assert.equal(await cancel, true);
+  await open().poll();
+  assert.deepEqual(notifications, []);
+  assert.deepEqual(open().current(), []);
+});
+
+test("升级响应丢失后刷新列表只合并相同升级 ID，不动同规则的其他版本", async (t) => {
+  const ticket = { clientId: "device", upgradeId: "upgrade" };
+  const source = { ...local("A"), pendingUpgrade: ticket };
+  const { open } = sharedTabs(t, [source]);
+  const push: WebReminder = { ...local("A"), mode: "push", id: "server-A" };
+  const list = createServerReminderList(() => {}, createLocalReminderStore());
+  await list.refresh(async () => [push]);
+  assert.deepEqual(open().current(), [source]);
+  await list.refresh(async () => [{ ...push, upgradeId: ticket.upgradeId }]);
+  assert.deepEqual(open().current(), []);
+});
+
+test("撤销丢响应或换了客户端身份时保留待确认状态，原身份重试才报告成功", async (t) => {
+  const ticket = { clientId: "device", upgradeId: "upgrade" };
+  const source = { ...local("A"), pendingUpgrade: ticket };
+  const { open } = sharedTabs(t, [source]);
+  let attempt = 0;
+  const list = createServerReminderList(() => {}, createLocalReminderStore(), {
+    prepareUpgrade: assert.fail,
+    async cancelUpgrade(id) {
+      assert.equal(id, ticket.upgradeId);
+      if (++attempt === 1) throw new Error("丢响应");
+      return { clientId: attempt === 2 ? "other" : ticket.clientId };
+    }
+  });
+  await assert.rejects(list.cancel(source, assert.fail), /丢响应/);
+  assert.deepEqual(open().current(), [source]);
+  await assert.rejects(list.cancel(source, assert.fail), /身份已变更/);
+  assert.deepEqual(open().current(), [source]);
+  assert.equal(await list.cancel(source, assert.fail), true);
+  assert.deepEqual(open().current(), []);
 });
