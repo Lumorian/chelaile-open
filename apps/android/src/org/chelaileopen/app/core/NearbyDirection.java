@@ -1,6 +1,7 @@
 package org.chelaileopen.app.core;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -71,6 +72,21 @@ public final class NearbyDirection {
 
     private static String trim(String value) {
         return value == null ? "" : value.trim();
+    }
+
+    /** 详情可能包含对向站台。只取目标站台的线路，缺失时留空以便按距离选择并重试。 */
+    public static Set<String> platformLineIds(Models.StationDetail detail, String physicalStId) {
+        Set<String> ids = new HashSet<>();
+        if (detail == null || physicalStId == null || physicalStId.isEmpty()) return ids;
+        for (Models.StationEntry entry : detail.entries) {
+            if (entry == null || !physicalStId.equals(entry.physicalStId) || entry.lines == null) continue;
+            for (Models.StationLine line : entry.lines) {
+                if (line == null || line.line == null) continue;
+                String id = line.line.lineId;
+                if (id != null && !id.isEmpty()) ids.add(id);
+            }
+        }
+        return ids;
     }
 
     /**

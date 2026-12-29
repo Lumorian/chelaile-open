@@ -26,7 +26,43 @@ public final class NearbyDirectionTest {
         return new HashSet<>(Arrays.asList(values));
     }
 
+    private static Models.StationEntry platform(String id, String... lineIds) {
+        Models.StationEntry entry = new Models.StationEntry();
+        entry.physicalStId = id;
+        for (String lineId : lineIds) {
+            Models.StationLine line = new Models.StationLine();
+            line.line.lineId = lineId;
+            entry.lines.add(line);
+        }
+        return entry;
+    }
+
+    private static void testPlatformDirections() {
+        Models.NearLine near = line("38", "2410075", "A-dir", 0, 30);
+        Models.NearLine far = line("38", "2410075", "B-dir", 1, 260);
+        List<Models.NearLine> dirs = Arrays.asList(far, near);
+        Models.StationDetail detail = new Models.StationDetail();
+
+        detail.entries = Arrays.asList(platform("A"), platform("B", "B-dir"));
+        Set<String> empty = NearbyDirection.platformLineIds(detail, "A");
+        check(NearbyDirection.pickDirection(dirs, empty) == near,
+                "目标站台无线路时应按距离选择，实际提取到 " + empty);
+        check(empty.isEmpty(), "目标站台无线路时不能缓存其他站台的线路");
+
+        Set<String> missing = NearbyDirection.platformLineIds(detail, "C");
+        check(missing.isEmpty(), "站台 ID 均不匹配时应返回空集合");
+        check(NearbyDirection.pickDirection(dirs, missing) == near,
+                "站台 ID 均不匹配时应按距离选择");
+
+        detail.entries = Arrays.asList(platform("A", "A-dir"), platform("B", "B-dir"));
+        Set<String> matched = NearbyDirection.platformLineIds(detail, "B");
+        check(matched.equals(ids("B-dir")), "只应提取目标站台的线路");
+        check(NearbyDirection.pickDirection(dirs, matched) == far,
+                "目标站台唯一命中时应优先采用站台数据");
+    }
+
     public static void main(String[] args) {
+        testPlatformDirections();
         Models.NearLine a = line("38", "2410075", "751135962641", 0, 388);
         Models.NearLine b = line("38", "2410075", "751135962642", 1, 640);
         Models.NearLine c = line("1", "2410080", "751135962651", 0, 640);
