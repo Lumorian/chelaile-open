@@ -1,4 +1,4 @@
-# 车来了 · 开放版（Android）
+# 车来了 · 开放版（Android / Web PWA）
 
 ## ⚠️ 免责声明
 
@@ -17,6 +17,7 @@
 <p align="center">
   <img alt="license" src="https://img.shields.io/badge/license-MIT-blue.svg" />
   <img alt="android" src="https://img.shields.io/badge/Android-7.0%2B-3DDC84.svg" />
+  <img alt="web pwa" src="https://img.shields.io/badge/Web-PWA-5A67D8.svg" />
   <img alt="version" src="https://img.shields.io/badge/version-0.3.2-3B82F6.svg" />
   <img alt="dependencies" src="https://img.shields.io/badge/runtime%20deps-0-brightgreen.svg" />
 </p>
@@ -27,14 +28,14 @@
 
 「车来了」是一款国内主流的实时公交 App，核心代码用娜迦（SecNeo）DexHelper 加固。本项目没有硬脱壳，而是从 APK 字符串池与公开 H5 流量中还原出同一套网关协议，然后用**纯 Java + Android SDK** 重写了一个可运行的客户端。
 
-交付形态是 **Android APK**，不是网页套壳：
+交付形态有两端：
 
-- 无 Gradle、无 AndroidX、无 Kotlin、无第三方运行时依赖；
-- 一个约 82 KB 的 APK，直接调用线上网关；
-- 附近线路、搜索、线路详情、发车时刻表、换向、收藏、上下车提醒、本机历史到站；
-- 深色/亮色界面与四档字号，无广告、无登录、无埋点、无上传。
+- **Android APK**：无 Gradle、无 AndroidX、无 Kotlin、无第三方运行时依赖，一个约 82 KB 的 APK 直接调用线上网关；
+- **Web 端 / PWA**：手机浏览器优先，支持 iOS Safari“添加到主屏幕”、持久化定位与使用状态、服务端 Web Push 后台到站提醒，无需 Mac 或开发者账号即可发布。
 
-仓库里的 TypeScript protocol/server/web/CLI 是最初的协议研究与调试实现，保留下来用于对照和抓包复现，**不是**本项目的交付客户端。
+Android 端提供附近线路、搜索、线路详情、发车时刻表、换向、收藏、上下车提醒、本机历史到站；Web 端提供同类核心实时公交功能与提醒。两端均无广告、无登录、无埋点。
+
+TypeScript protocol/server/web 现同时作为 Web 端的协议层、BFF 与前端实现；CLI 仍用于协议研究与抓包对照。
 
 ## 功能
 
@@ -159,6 +160,25 @@ APK 使用仓库内的 debug keystore 签名，只适合本地测试。正式分
 
 更多端点、字段和语义见 [docs/06-Android客户端.md](docs/06-Android客户端.md) 与 [docs/02-协议参考.md](docs/02-协议参考.md)。
 
+## Web 端 / PWA
+
+适合没有 Mac / 开发者账号的 iPhone 用户，也支持 Android 浏览器：
+
+- 浏览器 / PWA 界面：附近线路、搜索、线路详情、收藏、定位与城市切换、设置；
+- 记住用户状态：城市、定位、收藏、上次页面、搜索与提醒保存在 `localStorage`，再次打开无需重新定位；
+- 上下车提醒：服务端每 15 秒检查并发送 Web Push，浏览器前台时本地每 15 秒检查作为兜底；
+- PWA 能力：主屏幕安装、离线应用外壳、主屏幕快捷方式、屏幕常亮（前台）。
+
+快速运行（Node.js >= 22）：
+
+```bash
+npm install
+npm run build
+npm start
+```
+
+默认访问 `http://127.0.0.1:8787`。**PWA 与通知需要 HTTPS**，iPhone 请通过部署到 HTTPS 的站点打开，并在 Safari 中“添加到主屏幕”后到设置页开启通知。完整部署、VPS / Nginx 示例、环境变量与 iOS 限制见 [docs/07-web-pwa.md](docs/07-web-pwa.md)。
+
 ## 横向时间轴与蓝点
 
 - 时间轴横向滚动，打开线路页会先自动聚焦到离你最近的站；
@@ -177,8 +197,8 @@ APK 使用仓库内的 debug keystore 签名，只适合本地测试。正式分
 4. **搜索是客户端过滤**：服务端 encryptedNSearch 参数未逆清；首次需下载整城线路表，北京约 1.5 MB。
 5. **时刻表并非所有线路都有**：只有 lineDetail.depTable=1 的线路才请求 depTimeTable。
 6. **历史到站只在本机**：公开接口不提供历史到站；本机记录依赖多次打开线路页，样本少时只显示「还没有记录」。
-7. **提醒依赖前台服务**：系统省电策略可能回收；轮询间隔 20 秒，精度有限。
-8. **未实现**：地图选站、地铁换乘、账号登录、支付、广告、系统推送、语音搜索。
+7. **提醒可靠性受系统限制**：Android 端依赖前台服务轮询，轮询间隔 20 秒；Web 端由服务端每 15 秒检查并发送 Web Push，前台另有本地 15 秒兜底。iOS 需 16.4+ 且必须添加到主屏幕，后台推送仍受系统省电策略影响，无法保证必达。
+8. **未实现**：地图选站、地铁换乘、账号登录、支付、广告、语音搜索。
 9. **路线推荐只做直达**：按起点附近线路与完整站序匹配上/下车站，暂不做一次换乘；无直达时会明确提示「没有找到直达方案」。
 10. **接口可能随时变更**：本项目只做学习研究，不保证长期可用。
 
@@ -186,8 +206,8 @@ APK 使用仓库内的 debug keystore 签名，只适合本地测试。正式分
 
     apps/android/       主交付物：Android 客户端
     packages/protocol/  TypeScript 协议库（协议对照与测试用）
-    packages/server/    本地 BFF（研究/调试用）
-    apps/web/           React Web 界面（研究/调试用，非交付客户端）
+    packages/server/    BFF：代理协议接口、托管 Web 静态资源、Web Push 提醒
+    apps/web/           React Web / PWA 客户端（iOS 与手机浏览器使用）
     apps/cli/           命令行客户端（调试用）
     docs/               逆向报告、协议、架构、Android 说明、合规
     tests/              协议单元测试与线上联调
@@ -202,6 +222,7 @@ APK 使用仓库内的 debug keystore 签名，只适合本地测试。正式分
 | [docs/04-合规与免责.md](docs/04-合规与免责.md) | 法律边界、抓取频率、数据归属、侵权处理 |
 | [docs/05-路线图与已知问题.md](docs/05-路线图与已知问题.md) | Android 0.3.2 状态、已知问题与后续计划 |
 | [docs/06-Android客户端.md](docs/06-Android客户端.md) | Android 架构、构建、协议、时间轴/时刻表/提醒/坐标、验证清单 |
+| [docs/07-web-pwa.md](docs/07-web-pwa.md) | Web / PWA 功能、本地运行、HTTPS 与 VPS 部署、iOS 通知限制、提醒接口 |
 
 ## 合规与免责
 

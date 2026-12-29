@@ -47,13 +47,25 @@ export function isDemoEnabled(): boolean {
 
 const later = <T>(value: T): Promise<T> => new Promise((resolve) => window.setTimeout(() => resolve(value), 180));
 
-async function get<T>(path: string, params: Record<string, string | number | undefined> = {}): Promise<T> {
+async function request<T>(
+  method: "GET" | "POST" | "DELETE",
+  path: string,
+  params: Record<string, string | number | undefined> = {},
+  payload?: unknown
+): Promise<T> {
   const qs = new URLSearchParams();
   for (const [k, v] of Object.entries(params)) {
     if (v !== undefined && v !== null && v !== "") qs.set(k, String(v));
   }
   const url = BASE + path + (qs.toString() ? "?" + qs.toString() : "");
-  const res = await fetch(url, { headers: { Accept: "application/json" } });
+  const res = await fetch(url, {
+    method,
+    headers: {
+      Accept: "application/json",
+      ...(payload !== undefined ? { "Content-Type": "application/json" } : {})
+    },
+    body: payload !== undefined ? JSON.stringify(payload) : undefined
+  });
   const text = await res.text();
   let body: Envelope<T>;
   try {
@@ -65,9 +77,61 @@ async function get<T>(path: string, params: Record<string, string | number | und
   return body.data;
 }
 
+async function get<T>(path: string, params: Record<string, string | number | undefined> = {}): Promise<T> {
+  return request<T>("GET", path, params);
+}
+
+async function post<T>(path: string, payload: unknown): Promise<T> {
+  return request<T>("POST", path, {}, payload);
+}
+
+async function del<T>(path: string, params: Record<string, string | number | undefined> = {}): Promise<T> {
+  return request<T>("DELETE", path, params);
+}
+
 export interface LocateResult {
   name: string | null;
   city: City | null;
+}
+
+export interface PushSubscriptionPayload {
+  endpoint: string;
+  keys: { p256dh: string; auth: string };
+}
+
+export interface ServerReminderPayload {
+  id: string;
+  lineId: string;
+  lineName: string;
+  cityId: string;
+  direction: number;
+  stationName: string;
+  nextStationName?: string;
+  stationOrder: number;
+  advance: number;
+  kind: "board" | "alight";
+  createdAt: number;
+  expiresAt: number;
+  status: "active" | "fired" | "expired" | "error";
+  lastCheckedAt?: number;
+  lastAttemptAt?: number;
+  lastError?: string;
+  firedAt?: number;
+}
+
+export interface CreateReminderPayload {
+  clientId: string;
+  subscription: PushSubscriptionPayload;
+  lineId: string;
+  lineName: string;
+  cityId: string;
+  direction: number;
+  stationName: string;
+  nextStationName: string;
+  stationOrder: number;
+  advance: number;
+  kind: "board" | "alight";
+  ttlMinutes?: number;
 }
 
 export const api = {
@@ -77,6 +141,23 @@ export const api = {
 
   locate: (lat: number, lng: number) =>
     demoEnabled ? later<LocateResult>({ name: "韶关", city: demoCities[0] }) : get<LocateResult>("/api/locate", { lat, lng }),
+
+  pushVapidPublicKey: () => get<{ publicKey: string; subject: string }>("/api/push/vapid-public-key"),
+
+  pushTest: (subscription: PushSubscriptionPayload) =>
+    post<{ delivered: boolean; pushServiceStatus: number }>("/api/push/test", subscription),
+
+  listReminders: (clientId: string) =>
+    get<{ reminders: ServerReminderPayload[] }>("/api/reminders", { clientId }),
+
+  createReminder: (payload: CreateReminderPayload) =>
+    post<{ reminder: ServerReminderPayload }>("/api/reminders", payload),
+
+  deleteReminder: (id: string, clientId: string) =>
+    del<{ removed: boolean }>("/api/reminders/" + encodeURIComponent(id), { clientId }),
+
+  refreshSubscription: (payload: { clientId: string; subscription: PushSubscriptionPayload; oldEndpoint?: string }) =>
+    post<{ updated: number }>("/api/push/refresh-subscription", payload),
 
   searchLines: (cityId: string, q: string, limit = 40) =>
     demoEnabled ? later(demoSearchLines(q)) : get<LineSummary[]>("/api/lines", { cityId, q, limit }),

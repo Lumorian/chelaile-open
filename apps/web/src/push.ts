@@ -1,0 +1,248 @@
+/**
+ * Web Push / PWA 辅助：
+ * - Service Worker 注册与能力检测（iOS 需要 16.4+ 且从主屏幕独立窗口打开）
+ * - 订阅推送（VAPID）、发送测试通知
+ * - 安装到主屏幕提示的捕获与调用
+ * - 提醒规则与状态的文案
+ */
+import { api, type PushSubscriptionPayload, type ServerReminderPayload } from "./api.ts";
+import type { ReminderKind } from "../../../packages/protocol/src/index.ts";
+
+export interface PushEnvironment {
+  isIOS: boolean;
+  isStandalone: boolean;
+  isSecure: boolean;
+  hasSW: boolean;
+  hasPush: boolean;
+  hasNotification: boolean;
+  permission: NotificationPermission | "unsupported";
+  supported: boolean;
+  reason: string | null;
+}
+
+export function getPushEnvironment(): PushEnvironment {
+  if (typeof window === "undefined") {
+    return {
+      isIOS: false,
+      isStandalone: false,
+      isSecure: false,
+      hasSW: false,
+      hasPush: false,
+      hasNotification: false,
+      permission: "unsupported",
+      supported: false,
+      reason: "非浏览器环境"
+    };
+  }
+  const nav = navigator as Navigator & { standalone?: boolean };
+  const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  const isStandalone =
+    (typeof window.matchMedia === "function" && window.matchMedia("(display-mode: standalone)").matches) ||
+    nav.standalone === true;
+  const isSecure = window.isSecureContext;
+  const hasSW = "serviceWorker" in navigator;
+  const hasPush = "PushManager" in window;
+  const hasNotification = "Notification" in window;
+  const permission: NotificationPermission | "unsupported" = hasNotification ? Notification.permission : "unsupported";
+
+  let reason: string | null = null;
+  if (!isSecure) reason = "需要 HTTPS（localhost 除外）";
+  else if (!hasNotification) reason = "浏览器不支持系统通知";
+  else if (!hasSW || !hasPush) reason = "浏览器不支持 Web Push";
+  else if (isIOS && !isStandalone) reason = "iPhone / iPad 需先添加到主屏幕，并从主屏幕图标打开";
+
+  return { isIOS, isStandalone, isSecure, hasSW, hasPush, hasNotification, permission, supported: reason === null, reason };
+}
+
+let swRegisterPromise: Promise<ServiceWorkerRegistration | null> | null = null;
+
+/** 注册 Service Worker（同源 /sw.js，作用域 /）。 */
+export function registerServiceWorker(): Promise<ServiceWorkerRegistration | null> {
+  if (swRegisterPromise) return swRegisterPromise;
+  if (typeof navigator === "undefined" || !("serviceWorker" in navigator) || !window.isSecureContext) {
+    swRegisterPromise = Promise.resolve(null);
+    return swRegisterPromise;
+  }
+  swRegisterPromise = navigator.serviceWorker
+    .register("/sw.js", { scope: "/" })
+    .then(async (reg) => {
+      // 有新版本时提示等待中的 worker 立即接管
+      if (reg.waiting) reg.waiting.postMessage({ type: "SKIP_WAITING" });
+      reg.addEventListener("updatefound", () => {
+        const next = reg.installing;
+        if (!next) return;
+        next.addEventListener("statechange", () => {
+          if (next.state === "installed" && navigator.serviceWorker.controller) {
+            next.postMessage({ type: "SKIP_WAITING" });
+          }
+        });
+      });
+      return reg;
+    })
+    .catch((err) => {
+      console.warn("Service Worker 注册失败", err);
+      return null;
+    });
+  return swRegisterPromise;
+}
+
+function arrayBufferToBase64Url(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 1) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function urlBase64ToUint8Array(value: string): Uint8Array<ArrayBuffer> {
+  const padding = "=".repeat((4 - (value.length % 4)) % 4);
+  const base64 = (value + padding).replace(/-/g, "+").replace(/_/g, "/");
+  const raw = atob(base64);
+  const bytes = new Uint8Array(new ArrayBuffer(raw.length));
+  for (let i = 0; i < raw.length; i += 1) bytes[i] = raw.charCodeAt(i);
+  return bytes;
+}
+
+function subscriptionToPayload(subscription: PushSubscription): PushSubscriptionPayload {
+  const json = subscription.toJSON();
+  const endpoint = json.endpoint ?? subscription.endpoint;
+  const p256dh = json.keys?.p256dh;
+  const auth = json.keys?.auth;
+  if (!endpoint || !p256dh || !auth) throw new Error("浏览器没有返回完整的推送订阅信息");
+  return { endpoint, keys: { p256dh, auth } };
+}
+
+/**
+ * 申请通知权限并拿到当前浏览器对该 VAPID 公钥的推送订阅。
+ * 必须由用户点击触发（iOS 要求用户手势）。
+ */
+export async function ensurePushSubscription(): Promise<PushSubscriptionPayload> {
+  const env = getPushEnvironment();
+  if (!env.supported) throw new Error(env.reason ?? "当前环境不支持 Web Push");
+  if (Notification.permission !== "granted") {
+    const permission = await Notification.requestPermission();
+    if (permission !== "granted") {
+      throw new Error(permission === "denied" ? "通知权限被拒绝，请在浏览器/系统设置中开启" : "未授予通知权限");
+    }
+  }
+  await registerServiceWorker();
+  const reg = await navigator.serviceWorker.ready;
+  const { publicKey } = await api.pushVapidPublicKey();
+  let subscription = await reg.pushManager.getSubscription();
+  if (subscription) {
+    const currentKey = subscription.options.applicationServerKey
+      ? arrayBufferToBase64Url(subscription.options.applicationServerKey)
+      : "";
+    // 服务端 VAPID 密钥变了：旧订阅无法再推送，需要重新订阅
+    if (currentKey && currentKey !== publicKey) {
+      try {
+        await subscription.unsubscribe();
+      } catch {
+        // ignore
+      }
+      subscription = null;
+    }
+  }
+  if (!subscription) {
+    subscription = await reg.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: urlBase64ToUint8Array(publicKey)
+    });
+  }
+  return subscriptionToPayload(subscription);
+}
+
+/** 开启推送订阅并让服务端发一条测试通知。 */
+export async function enablePushAndTest(): Promise<{ ok: boolean; message: string }> {
+  try {
+    const subscription = await ensurePushSubscription();
+    await api.pushTest(subscription);
+    return { ok: true, message: "测试通知已发送，请留意系统通知栏" };
+  } catch (err) {
+    return { ok: false, message: err instanceof Error ? err.message : "推送测试失败" };
+  }
+}
+
+/** 打开页面时尝试同步一次通知权限状态（某些浏览器支持读取权限）。 */
+export function readNotificationPermission(): NotificationPermission | "unsupported" {
+  if (typeof window === "undefined" || !("Notification" in window)) return "unsupported";
+  return Notification.permission;
+}
+
+// ---------- 安装到主屏幕（beforeinstallprompt） ----------
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: "accepted" | "dismissed" }>;
+}
+
+let deferredInstallPrompt: BeforeInstallPromptEvent | null = null;
+
+if (typeof window !== "undefined") {
+  window.addEventListener("beforeinstallprompt", (event) => {
+    event.preventDefault();
+    deferredInstallPrompt = event as BeforeInstallPromptEvent;
+    window.dispatchEvent(new Event("chelaile:installprompt"));
+  });
+  window.addEventListener("appinstalled", () => {
+    deferredInstallPrompt = null;
+    window.dispatchEvent(new Event("chelaile:installprompt"));
+  });
+}
+
+export function hasInstallPrompt(): boolean {
+  return deferredInstallPrompt !== null;
+}
+
+export async function promptInstall(): Promise<"accepted" | "dismissed" | "unavailable"> {
+  const event = deferredInstallPrompt;
+  if (!event) return "unavailable";
+  try {
+    await event.prompt();
+    const choice = await event.userChoice;
+    deferredInstallPrompt = null;
+    window.dispatchEvent(new Event("chelaile:installprompt"));
+    return choice.outcome;
+  } catch {
+    return "unavailable";
+  }
+}
+
+// ---------- 提醒相关文案 ----------
+export function reminderRuleText(rule: { kind: ReminderKind; advance: number }): string {
+  if (rule.kind === "alight") {
+    return rule.advance <= 0 ? "到站时提醒下车" : `提前 ${rule.advance} 站提醒下车`;
+  }
+  return rule.advance <= 0 ? "车辆到站时提醒" : `提前 ${rule.advance} 站提醒到站`;
+}
+
+export function reminderStatusText(status: ReminderStatus): string {
+  switch (status) {
+    case "active":
+      return "进行中";
+    case "fired":
+      return "已触发";
+    case "expired":
+      return "已过期";
+    case "error":
+      return "异常";
+  }
+}
+
+export type ReminderStatus = "active" | "fired" | "expired" | "error";
+
+export function reminderUrlFor(record: {
+  lineId: string;
+  lineName: string;
+  stationName: string;
+  cityId: string;
+}): string {
+  const q = new URLSearchParams({
+    name: record.lineName,
+    start: record.stationName,
+    cityId: record.cityId
+  });
+  return `/#/line/${encodeURIComponent(record.lineId)}?${q.toString()}`;
+}
+
+export function isServerReminder(r: ServerReminderPayload): boolean {
+  return !r.id.startsWith("local-");
+}

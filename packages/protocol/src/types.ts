@@ -107,6 +107,8 @@ export interface BusInfo {
   busId?: string;
   order?: number;
   distance?: number;
+  /** 车辆距目标站/当前站的距离（米），上游真实字段 */
+  distanceToSc?: number;
   time?: number;
   lat?: number;
   lng?: number;

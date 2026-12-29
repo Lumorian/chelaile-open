@@ -1,4 +1,4 @@
-import { StoreProvider, useStore } from "./store.tsx";
+import { StoreProvider, parseHash, useStore } from "./store.tsx";
 import { NearbyView } from "./views/NearbyView.tsx";
 import { SearchView } from "./views/SearchView.tsx";
 import { LineView } from "./views/LineView.tsx";
@@ -6,11 +6,11 @@ import { StationView } from "./views/StationView.tsx";
 import { FavoritesView } from "./views/FavoritesView.tsx";
 import { SettingsView } from "./views/SettingsView.tsx";
 import { CitySheet } from "./components/CitySheet.tsx";
-import { BackIcon, BusIcon, GearIcon, SearchIcon, StarIcon } from "./components/Icons.tsx";
+import { BackIcon, BellIcon, BusIcon, GearIcon, SearchIcon, StarIcon } from "./components/Icons.tsx";
 import { useState } from "react";
 
 function Shell() {
-  const { page, navigate, back, city, toast } = useStore();
+  const { page, navigate, back, city, toast, reminderAlert, dismissReminderAlert } = useStore();
   const [sheet, setSheet] = useState(false);
   const isDetail = page.kind === "line" || page.kind === "station";
   const tab = isDetail ? "" : page.kind;
@@ -72,6 +72,40 @@ function Shell() {
       </nav>
 
       <CitySheet open={sheet} onClose={() => setSheet(false)} />
+      {reminderAlert ? (
+        <div className="reminder-banner" role="alert">
+          <span className="reminder-banner-icon">
+            <BellIcon size={18} />
+          </span>
+          <div className="reminder-banner-body">
+            <div className="t">{reminderAlert.title}</div>
+            {reminderAlert.body ? <div className="d">{reminderAlert.body}</div> : null}
+          </div>
+          <div className="reminder-banner-actions">
+            <button
+              className="banner-open"
+              onClick={() => {
+                const url = reminderAlert.url;
+                dismissReminderAlert();
+                if (url) {
+                  try {
+                    const parsed = new URL(url, location.origin);
+                    const target = parsed.hash.startsWith("#/line/") ? parseHash(parsed.hash) : null;
+                    if (target) navigate(target);
+                  } catch {
+                    // ignore malformed url
+                  }
+                }
+              }}
+            >
+              查看
+            </button>
+            <button className="banner-close" aria-label="关闭提醒" onClick={dismissReminderAlert}>
+              ✕
+            </button>
+          </div>
+        </div>
+      ) : null}
       {toast ? <div className="toast">{toast}</div> : null}
     </div>
   );

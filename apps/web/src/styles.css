@@ -16,6 +16,7 @@
   --shadow: 0 1px 2px rgba(16, 24, 40, 0.04), 0 4px 16px rgba(16, 24, 40, 0.06);
   --radius: 16px;
   --radius-sm: 10px;
+  --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
   --nav-h: 56px;
 }
@@ -73,7 +74,7 @@ input, select { font: inherit; }
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 12px 16px;
+  padding: calc(12px + var(--safe-top)) 16px 12px;
   background: color-mix(in srgb, var(--bg-elevated) 88%, transparent);
   backdrop-filter: saturate(180%) blur(12px);
   border-bottom: 1px solid var(--border);
@@ -271,10 +272,17 @@ input, select { font: inherit; }
   display: grid;
   grid-template-columns: 26px 1fr auto;
   gap: 10px;
-  padding: 8px 16px;
+  padding: 10px 16px;
   position: relative;
   align-items: center;
+  width: 100%;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+  background: transparent;
+  transition: background 0.15s ease;
 }
+.tl-item:last-child { border-bottom: none; }
+.tl-item:active { background: var(--bg-sunken); }
 .tl-item .dot {
   width: 11px; height: 11px; border-radius: 50%;
   background: var(--bg-elevated); border: 2px solid var(--text-tertiary);
@@ -382,3 +390,231 @@ input, select { font: inherit; }
 
 .back-row { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
 .back-row button { color: var(--accent); font-size: 14px; }
+/* ---------- 提醒 / 推送 / PWA ---------- */
+.station-tip {
+  padding: 0 4px 10px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.6;
+}
+.pill.reminder-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+  border: none;
+}
+.pill.reminder-pill:active { opacity: 0.7; }
+.reminder-tag {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 10.5px;
+  font-weight: 600;
+  vertical-align: middle;
+}
+
+.sheet-sub { font-size: 12px; color: var(--text-tertiary); margin-top: 2px; }
+.sheet-note {
+  margin: 12px 16px 4px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-sunken);
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.65;
+}
+.sheet-result {
+  margin: 8px 16px 4px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+.sheet-result.push {
+  background: color-mix(in srgb, var(--success) 14%, transparent);
+  color: var(--success);
+}
+.sheet-result.local {
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
+  color: color-mix(in srgb, var(--warn) 80%, var(--text));
+}
+.reminder-options { padding: 6px 12px 4px; display: flex; flex-direction: column; gap: 2px; }
+.reminder-option {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 10px;
+  text-align: left;
+  border-radius: 12px;
+  transition: background 0.15s ease;
+}
+.reminder-option:active { background: var(--bg-sunken); }
+.reminder-option:disabled { opacity: 0.55; }
+.ro-icon {
+  width: 34px; height: 34px; flex: none;
+  display: grid; place-items: center;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.ro-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.ro-label { font-size: 14.5px; font-weight: 500; }
+.ro-sub { font-size: 11.5px; color: var(--text-tertiary); }
+.ro-action { font-size: 12px; color: var(--text-tertiary); flex: none; }
+.sheet-divider { height: 1px; background: var(--border); margin: 10px 0; }
+.reminder-existing { padding: 0 16px 4px; }
+.re-title { font-size: 12px; color: var(--text-secondary); font-weight: 500; margin-bottom: 2px; }
+.re-empty { font-size: 12px; color: var(--text-tertiary); padding: 8px 0 12px; }
+.reminder-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
+}
+.reminder-row:last-child { border-bottom: none; }
+.rr-body { flex: 1; min-width: 0; }
+.rr-title { font-size: 13.5px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.rr-sub { font-size: 11.5px; color: var(--text-tertiary); margin-top: 3px; line-height: 1.5; word-break: break-word; }
+.rr-action {
+  flex: none;
+  font-size: 12px;
+  color: var(--danger);
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: var(--bg-sunken);
+}
+.rr-action:disabled { opacity: 0.5; }
+.rr-badge, .reminder-badge {
+  display: inline-block;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.6;
+  background: var(--bg-sunken);
+  color: var(--text-secondary);
+}
+.rr-badge.active, .reminder-badge.active {
+  background: color-mix(in srgb, var(--success) 16%, transparent);
+  color: var(--success);
+}
+.rr-badge.fired, .reminder-badge.fired {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.rr-badge.error, .reminder-badge.error {
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+  color: var(--danger);
+}
+.sheet-tip { padding: 10px 16px 6px; font-size: 11.5px; color: var(--text-tertiary); line-height: 1.65; }
+
+/* ---------- 设置页 ---------- */
+.push-status { padding: 14px 16px 12px; }
+.push-status .t { font-size: 14.5px; font-weight: 600; }
+.push-status .d { font-size: 12px; color: var(--text-secondary); margin-top: 4px; line-height: 1.65; }
+.settings-actions { padding: 0 16px 12px; display: flex; flex-direction: column; gap: 8px; }
+.action-btn {
+  width: 100%;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: var(--bg-sunken);
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 500;
+  transition: opacity 0.15s ease;
+}
+.action-btn.primary { background: var(--accent); color: #fff; }
+.action-btn:disabled { opacity: 0.6; }
+.action-btn:active { opacity: 0.8; }
+.install-hint { font-size: 12px; color: var(--text-tertiary); line-height: 1.65; }
+.install-hint.ok { color: var(--success); }
+.field-note { font-size: 12px; color: var(--text-secondary); line-height: 1.65; }
+.reminder-empty { padding: 18px 16px; font-size: 13px; color: var(--text-tertiary); line-height: 1.6; }
+.reminder-manage {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--border);
+}
+.reminder-manage:last-child { border-bottom: none; }
+.reminder-main { flex: 1; min-width: 0; }
+.reminder-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.reminder-title .line-name { font-size: 14.5px; font-weight: 600; }
+.reminder-mode {
+  display: inline-block;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--bg-sunken);
+  color: var(--text-tertiary);
+  font-size: 10.5px;
+  line-height: 1.6;
+}
+.reminder-rule { font-size: 13px; margin-top: 4px; }
+.reminder-meta { font-size: 11.5px; color: var(--text-tertiary); margin-top: 4px; line-height: 1.6; }
+.reminder-reason { font-size: 11.5px; color: var(--warn); margin-top: 3px; line-height: 1.6; word-break: break-word; }
+.reminder-action {
+  flex: none;
+  font-size: 12px;
+  color: var(--danger);
+  padding: 6px 11px;
+  border-radius: 999px;
+  background: var(--bg-sunken);
+}
+
+/* ---------- 应用内提醒横幅 ---------- */
+.reminder-banner {
+  position: fixed;
+  left: 50%;
+  top: calc(10px + var(--safe-top));
+  transform: translateX(-50%);
+  width: calc(100% - 24px);
+  max-width: 536px;
+  z-index: 80;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 11px 12px;
+  border-radius: 16px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  box-shadow: 0 8px 28px rgba(16, 24, 40, 0.22);
+  animation: banner-drop 0.22s ease;
+}
+@keyframes banner-drop {
+  from { opacity: 0; transform: translate(-50%, -10px); }
+  to { opacity: 1; transform: translate(-50%, 0); }
+}
+.reminder-banner-icon {
+  width: 34px; height: 34px; flex: none;
+  display: grid; place-items: center;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.reminder-banner-body { flex: 1; min-width: 0; }
+.reminder-banner-body .t { font-size: 14px; font-weight: 600; line-height: 1.4; }
+.reminder-banner-body .d { font-size: 12px; color: var(--text-secondary); margin-top: 2px; line-height: 1.55; word-break: break-word; }
+.reminder-banner-actions { flex: none; display: flex; align-items: center; gap: 4px; }
+.banner-open {
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 500;
+}
+.banner-close {
+  width: 26px; height: 26px;
+  display: grid; place-items: center;
+  color: var(--text-tertiary);
+  font-size: 12px;
+}

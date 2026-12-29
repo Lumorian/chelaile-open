@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
-import { StarIcon, BusIcon } from "../components/Icons.tsx";
+import { StarIcon, BusIcon, BellIcon } from "../components/Icons.tsx";
+import { ReminderSheet } from "../components/ReminderSheet.tsx";
 import { api } from "../api.ts";
 import { useStore, type Page } from "../store.tsx";
 import { nearestIndex } from "../lib/geo.ts";
@@ -8,13 +9,14 @@ import { formatClock, formatDistance, lineTitle, operationWindow, type LineDetai
 type LinePage = Extract<Page, { kind: "line" }>;
 
 export function LineView({ page }: { page: LinePage }) {
-  const { geo, isFavorite, toggleFavorite, showToast, city } = useStore();
+  const { geo, isFavorite, toggleFavorite, showToast, city, reminders } = useStore();
   const [route, setRoute] = useState<LineRouteData | null>(null);
   const [detail, setDetail] = useState<LineDetailData | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [updatedAt, setUpdatedAt] = useState<Date | null>(null);
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [tick, setTick] = useState(0);
+  const [reminderStation, setReminderStation] = useState<{ sn: string; order: number; nextSn: string } | null>(null);
 
   const cityId = page.cityId || city?.cityId || "241";
 
@@ -74,6 +76,15 @@ export function LineView({ page }: { page: LinePage }) {
   const status = info ? String(info.shortDesc || info.desc || "") : "";
   const assist = info?.assistDesc ? String(info.assistDesc) : "";
   const nextOp = info?.nextOperationTimeDesc ? String(info.nextOperationTimeDesc) : "";
+  const displayLineName = page.lineName || String(info?.name ?? route?.line?.name ?? "线路");
+  const remindedOrders = new Set(
+    reminders
+      .filter((r) => r.lineId === page.lineId && r.direction === 0 && r.status === "active")
+      .map((r) => r.stationOrder)
+  );
+  const openReminder = (station: { sn: string; order: number }, nextSn: string) => {
+    setReminderStation({ sn: station.sn, order: Number(station.order), nextSn });
+  };
 
   return (
     <div>
@@ -107,6 +118,18 @@ export function LineView({ page }: { page: LinePage }) {
           {status ? <span className="pill">{status}</span> : null}
           {assist ? <span className="pill live">{assist}</span> : null}
           {nextOp ? <span className="pill">{nextOp}</span> : null}
+          <button
+            className="pill reminder-pill"
+            onClick={() => {
+              const target = stations[targetIndex];
+              if (!target) return;
+              const nextSn = stations[Math.min(targetIndex + 1, stations.length - 1)]?.sn ?? target.sn;
+              openReminder(target, nextSn);
+            }}
+          >
+            <BellIcon size={13} />
+            到站提醒
+          </button>
         </div>
 
         <div style={{ display: "flex", justifyContent: "space-between", marginTop: 14, fontSize: 12, color: "var(--text-tertiary)" }}>
@@ -131,14 +154,24 @@ export function LineView({ page }: { page: LinePage }) {
         <span>途经站点</span>
         <span>{stations.length} 站</span>
       </div>
+      <div className="station-tip">点击任意站点，可设置到站 / 下车提醒（支持后台推送）</div>
 
       <div className="card timeline">
         {stations.map((station, index) => {
           const isTarget = index === targetIndex;
-          const hasBus = busOrders.has(Number(station.order));
-          const passed = busOrders.size > 0 && Number(station.order) < Math.min(...busOrders);
+          const order = Number(station.order);
+          const hasBus = busOrders.has(order);
+          const passed = busOrders.size > 0 && order < Math.min(...busOrders);
+          const nextSn = stations[Math.min(index + 1, stations.length - 1)]?.sn ?? station.sn;
+          const reminded = remindedOrders.has(order);
           return (
-            <div key={station.sId + "-" + index} className={"tl-item" + (isTarget ? " target" : "") + (passed ? " passed" : "")}>
+            <button
+              type="button"
+              key={station.sId + "-" + index}
+              className={"tl-item" + (isTarget ? " target" : "") + (passed ? " passed" : "")}
+              onClick={() => openReminder(station, nextSn)}
+              aria-label={"为 " + station.sn + " 设置提醒"}
+            >
               <span className="rail" />
               <span className="dot" style={hasBus ? { background: "var(--success)", borderColor: "var(--success)" } : undefined} />
               <span>
@@ -147,12 +180,25 @@ export function LineView({ page }: { page: LinePage }) {
                   <div className="metro">地铁 {station.metros.map((m) => m.fullName ?? m.lineNo).join(" / ")}</div>
                 ) : null}
               </span>
-              <span className="ord">{hasBus ? <BusIcon size={13} /> : station.distanceToSp ? formatDistance(station.distanceToSp) : ""}</span>
-            </div>
+              <span className="ord">
+                {hasBus ? <BusIcon size={13} /> : station.distanceToSp ? formatDistance(station.distanceToSp) : ""}
+                {reminded ? <span className="reminder-tag">提醒中</span> : null}
+              </span>
+            </button>
           );
         })}
         {stations.length === 0 ? <div className="empty">暂无站点数据</div> : null}
       </div>
+
+      <ReminderSheet
+        open={reminderStation !== null}
+        onClose={() => setReminderStation(null)}
+        lineId={page.lineId}
+        lineName={displayLineName}
+        cityId={cityId}
+        direction={0}
+        station={reminderStation}
+      />
 
       <div className="footer-note">
         到站时间仅供参考，实际以车辆运行为准。
