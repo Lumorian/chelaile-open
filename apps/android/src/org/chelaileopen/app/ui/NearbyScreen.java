@@ -211,6 +211,7 @@ public class NearbyScreen extends Screen {
             return new NearLoad(near, stations, geoKey);
         }, loaded -> {
             loading = false;
+            if (!visible) return;
             if (loaded.stations != null) {
                 nearestBySid.clear();
                 for (Models.NearStation st : loaded.stations.stations) {
@@ -228,6 +229,7 @@ public class NearbyScreen extends Screen {
             render(currentNear);
         }, error -> {
             loading = false;
+            if (!visible) return;
             updatedView.setText("加载失败：" + friendly(error) + " · 点按重试");
             updatedView.setTextColor(Ui.RED);
             updatedView.setOnClickListener(v -> {
@@ -434,17 +436,20 @@ public class NearbyScreen extends Screen {
         app.run(() -> {
             Models.StationDetail detail = app.api.stationDetail(st.physicalStId, stationName, cityId);
             Set<String> ids = new HashSet<>();
-            for (Models.StationEntry entry : detail.entries) {
-                if (!st.physicalStId.equals(entry.physicalStId)) continue;
-                for (Models.StationLine line : entry.lines) {
-                    if (line.line != null && line.line.lineId != null && !line.line.lineId.isEmpty()) {
-                        ids.add(line.line.lineId);
-                    }
+            if (detail != null) {
+                for (Models.StationEntry entry : detail.entries) {
+                    if (!st.physicalStId.equals(entry.physicalStId)) continue;
+                    collectLineIds(entry, ids);
+                }
+                if (ids.isEmpty() && !detail.entries.isEmpty()) {
+                    // 站台 ID 没匹配上或该条无线路时，退回所有条目线路并集，避免误判为空。
+                    for (Models.StationEntry entry : detail.entries) collectLineIds(entry, ids);
                 }
             }
             return ids;
         }, ids -> {
             pendingPlatforms.remove(key);
+            if (ids == null || ids.isEmpty()) return; // 不缓存空结果，下次刷新继续重试
             app.cachePlatformLines(cityId, st.physicalStId, ids);
             if (visible && currentNear != null && app.nearbyMode() == App.NEARBY_SINGLE
                     && singleChoiceChanged(cityId, st)) {
@@ -454,6 +459,15 @@ public class NearbyScreen extends Screen {
             // 仅解除 pending，不记永久失败；下一次自动刷新会重试站点详情，期间先用启发式方向。
             pendingPlatforms.remove(key);
         });
+    }
+
+    private static void collectLineIds(Models.StationEntry entry, Set<String> ids) {
+        if (entry == null || entry.lines == null) return;
+        for (Models.StationLine line : entry.lines) {
+            if (line.line != null && line.line.lineId != null && !line.line.lineId.isEmpty()) {
+                ids.add(line.line.lineId);
+            }
+        }
     }
 
     /** 平台线路集合补到后，只有实际选中的方向变化时才刷新列表，避免无谓跳动滚动位置。 */

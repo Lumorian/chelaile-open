@@ -22,14 +22,24 @@ public final class NearbyDirection {
         return name + "|" + no;
     }
 
-    /** 按线路名称 + 线路编号分组，保留原始顺序。 */
+    /**
+     * 按线路名称 + 线路编号分组，保留原始顺序。
+     * 同一组最多容纳两个方向，且方向不能重复；若起终点信息完整但无法互逆，也不合并。
+     */
     public static Map<String, List<Models.NearLine>> groupLines(List<Models.NearLine> lines) {
         Map<String, List<Models.NearLine>> grouped = new LinkedHashMap<>();
         if (lines == null) return grouped;
         for (Models.NearLine n : lines) {
             if (n == null) continue;
-            String key = routeKey(n);
+            String base = routeKey(n);
+            String key = base;
+            int suffix = 1;
             List<Models.NearLine> bucket = grouped.get(key);
+            while (bucket != null && !compatible(bucket, n)) {
+                suffix++;
+                key = base + "|group" + suffix;
+                bucket = grouped.get(key);
+            }
             if (bucket == null) {
                 bucket = new ArrayList<>();
                 grouped.put(key, bucket);
@@ -37,6 +47,30 @@ public final class NearbyDirection {
             bucket.add(n);
         }
         return grouped;
+    }
+
+    private static boolean compatible(List<Models.NearLine> bucket, Models.NearLine n) {
+        if (bucket.isEmpty()) return true;
+        if (bucket.size() >= 2 || n.line == null) return false;
+        for (Models.NearLine existing : bucket) {
+            if (existing != null && existing.line != null && existing.line.direction == n.line.direction) {
+                return false;
+            }
+        }
+        Models.NearLine first = bucket.get(0);
+        if (first == null || first.line == null) return true;
+        String es = trim(first.line.startSn);
+        String ee = trim(first.line.endSn);
+        String ns = trim(n.line.startSn);
+        String ne = trim(n.line.endSn);
+        if (!es.isEmpty() && !ee.isEmpty() && !ns.isEmpty() && !ne.isEmpty()) {
+            return ns.equals(ee) && ne.equals(es);
+        }
+        return true;
+    }
+
+    private static String trim(String value) {
+        return value == null ? "" : value.trim();
     }
 
     /**
@@ -73,9 +107,11 @@ public final class NearbyDirection {
         return best != null ? best : dirs.get(0);
     }
 
+    /** 始终包含方向，避免上下行共享 lineId 时无法区分。 */
     public static String choiceKey(Models.NearLine n) {
         if (n == null || n.line == null) return "";
-        if (n.line.lineId != null && !n.line.lineId.isEmpty()) return n.line.lineId;
-        return routeKey(n) + "#" + n.line.direction;
+        String base = n.line.lineId != null && !n.line.lineId.isEmpty()
+                ? n.line.lineId : routeKey(n);
+        return base + "#" + n.line.direction;
     }
 }

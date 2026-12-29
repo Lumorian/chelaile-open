@@ -200,11 +200,14 @@ public class App extends Application {
     }
 
     public void cachePlatformLines(String cityId, String physicalStId, Set<String> lineIds) {
-        Set<String> copy = lineIds == null || lineIds.isEmpty()
-                ? Collections.<String>emptySet()
-                : Collections.unmodifiableSet(new HashSet<>(lineIds));
-        platformLineCache.put(cityId + "|" + physicalStId,
-                new PlatformLinesEntry(copy, System.currentTimeMillis()));
+        String key = cityId + "|" + physicalStId;
+        if (lineIds == null || lineIds.isEmpty()) {
+            // 空结果通常是瞬时失败或无数据，不写入缓存，让后续刷新继续重试。
+            platformLineCache.remove(key);
+            return;
+        }
+        Set<String> copy = Collections.unmodifiableSet(new HashSet<>(lineIds));
+        platformLineCache.put(key, new PlatformLinesEntry(copy, System.currentTimeMillis()));
     }
 
     /** 统一的后台任务入口：结果回主线程。 */
