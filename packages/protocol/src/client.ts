@@ -1,5 +1,6 @@
 import {
   AES_KEY,
+  APP_PARAMS,
   CITY_PARAMS,
   DEFAULT_API_BASE_URL,
   DEFAULT_BASE_URL,
@@ -16,6 +17,7 @@ import type {
   City,
   LineDetailData,
   LineRouteData,
+  LineTimeTableData,
   LineSummary,
   NearLinesData,
   NearStationsData,
@@ -240,7 +242,8 @@ export class ChelaileClient {
     geo?: GeoPoint;
   }): Promise<LineDetailData> {
     const geo = input.geo ?? this.geo;
-    return this.call<LineDetailData>(
+    const cityId = input.cityId ?? this.cityId;
+    const detail = await this.call<LineDetailData>(
       "/api/bus/line!encryptedLineDetail.action",
       {
         lineId: input.lineId,
@@ -250,12 +253,96 @@ export class ChelaileClient {
         nextStationName: input.nextStationName,
         lineNo: input.lineNo ?? "",
         targetOrder: input.targetOrder,
-        cityId: input.cityId ?? this.cityId,
+        cityId,
         lat: geo.lat,
         lng: geo.lng
       },
       { cryptoSigned: true }
     );
+
+    // 非韶关城市的 H5 线路详情只返回静态站点（buses=[]），但官方 App 的
+    // 明文 timeTable 接口仍有动态车辆。与 Android 端 Api.lineDetail 保持同一回退逻辑。
+    if ((detail.buses ?? []).length > 0) return detail;
+    try {
+      const dyn = await this.getLineTimeTable({
+        lineId: input.lineId,
+        lineName: input.lineName,
+        direction: input.direction,
+        targetOrder: input.targetOrder,
+        cityId,
+        geo
+      });
+      if (!dyn) return detail;
+      if (Array.isArray(dyn.buses) && dyn.buses.length > 0) {
+        detail.buses = dyn.buses;
+        detail.realData = true;
+        if ((detail.targetOrder ?? 0) <= 0 && (dyn.targetOrder ?? 0) > 0) {
+          detail.targetOrder = dyn.targetOrder as number;
+        }
+        if (detail.predictionText?.includes("暂无车辆")) detail.predictionText = "";
+        if (detail.depDesc?.includes("暂无车辆")) detail.depDesc = "";
+      }
+      if (detail.line && dyn.line) {
+        if ((dyn.line.state ?? 0) !== 0 || detail.line.state === -5) {
+          detail.line.state = dyn.line.state ?? 0;
+        }
+        const dynDesc = typeof dyn.line.desc === "string" ? dyn.line.desc : "";
+        if (dynDesc && (!detail.line.desc || detail.line.desc.includes("暂无车辆"))) {
+          detail.line.desc = dynDesc;
+        }
+        if (!detail.depDesc && dynDesc) detail.depDesc = dynDesc;
+      }
+    } catch {
+      // 动态补全失败不影响静态线路详情。
+    }
+    return detail;
+  }
+
+  /** 官方 App 的实时车辆接口（明文，不含完整站点表）。 */
+  async getLineTimeTable(input: {
+    lineId: string;
+    lineName: string;
+    direction: number | string;
+    targetOrder: number | string;
+    cityId?: string;
+    geo?: GeoPoint;
+  }): Promise<LineTimeTableData> {
+    const geo = input.geo ?? this.geo;
+    const cityId = input.cityId ?? this.cityId;
+    const params: Record<string, string> = {
+      ...APP_PARAMS,
+      userId: this.userId,
+      h5Id: this.userId,
+      cityId,
+      geo_lat: String(geo.lat),
+      geo_lng: String(geo.lng),
+      lat: String(geo.lat),
+      lng: String(geo.lng),
+      gpstype: "wgs",
+      lineId: input.lineId,
+      lineName: input.lineName,
+      direction: String(input.direction),
+      targetOrder: String(input.targetOrder)
+    };
+    const path = "/api/bus/line!timeTable.action";
+    const url = this.baseUrl + path + "?" + new URLSearchParams(params).toString();
+    const text = await getText(url, this.opts);
+    return this.parseJsonr<LineTimeTableData>(text, path);
+  }
+
+  private parseJsonr<T>(text: string, path: string): T {
+    const body = stripWrapper(text);
+    let json: { jsonr?: { status?: string; errmsg?: string | null; data?: unknown } };
+    try {
+      json = JSON.parse(body);
+    } catch {
+      throw new ApiError("parse", path, "响应不是合法 JSON: " + body.slice(0, 120));
+    }
+    const jsonr = json.jsonr ?? {};
+    if (jsonr.status !== "00") {
+      throw new ApiError(jsonr.status ?? "unknown", path, jsonr.errmsg ?? "接口返回非 00 状态");
+    }
+    return this.decode<T>(jsonr.data, path);
   }
 
   /** 车辆列表（非加密链路，字段更少）。 */
@@ -301,18 +388,7 @@ export class ChelaileClient {
     }
     const url = this.baseUrl + path + "?" + this.buildQuery(params, geo);
     const text = await getText(url, this.opts);
-    const body = stripWrapper(text);
-    let json: { jsonr?: { status?: string; errmsg?: string | null; data?: unknown } };
-    try {
-      json = JSON.parse(body);
-    } catch {
-      throw new ApiError("parse", path, "响应不是合法 JSON: " + body.slice(0, 120));
-    }
-    const jsonr = json.jsonr ?? {};
-    if (jsonr.status !== "00") {
-      throw new ApiError(jsonr.status ?? "unknown", path, jsonr.errmsg ?? "接口返回非 00 状态");
-    }
-    return this.decode<T>(jsonr.data, path);
+    return this.parseJsonr<T>(text, path);
   }
 
   /** data.encryptResult（AES-256-ECB/PKCS7, base64）→ 明文 JSON；否则原样返回。 */

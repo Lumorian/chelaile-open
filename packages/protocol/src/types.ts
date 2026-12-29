@@ -211,3 +211,14 @@ export interface StationDetailData {
   menuStyle?: number;
   [k: string]: unknown;
 }
+
+/** 官方 App 明文 /api/bus/line!timeTable.action 的结构（仅动态车辆与线路状态）。 */
+export interface LineTimeTableData {
+  line?: LineInfo;
+  buses?: BusInfo[];
+  targetOrder?: number;
+  realData?: boolean;
+  depDesc?: string;
+  predictionText?: string;
+  [k: string]: unknown;
+}

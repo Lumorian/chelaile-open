@@ -5,7 +5,7 @@
  * - 安装到主屏幕提示的捕获与调用
  * - 提醒规则与状态的文案
  */
-import { api, type PushSubscriptionPayload, type ServerReminderPayload } from "./api.ts";
+import { api, ensureClientAuth, type ClientAuth, type PushSubscriptionPayload, type ServerReminderPayload } from "./api.ts";
 import type { ReminderKind } from "../../../packages/protocol/src/index.ts";
 
 export interface PushEnvironment {
@@ -52,6 +52,47 @@ export function getPushEnvironment(): PushEnvironment {
   else if (isIOS && !isStandalone) reason = "iPhone / iPad 需先添加到主屏幕，并从主屏幕图标打开";
 
   return { isIOS, isStandalone, isSecure, hasSW, hasPush, hasNotification, permission, supported: reason === null, reason };
+}
+
+const PWA_DB_NAME = "chelaile-pwa";
+const PWA_DB_VERSION = 1;
+const PWA_STORE = "kv";
+
+function openPwaDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === "undefined") {
+      reject(new Error("IndexedDB 不可用"));
+      return;
+    }
+    const request = indexedDB.open(PWA_DB_NAME, PWA_DB_VERSION);
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      if (!db.objectStoreNames.contains(PWA_STORE)) db.createObjectStore(PWA_STORE);
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error ?? new Error("IndexedDB 打开失败"));
+  });
+}
+
+/**
+ * 把客户端 token 与 VAPID 公钥写入 IndexedDB，供 Service Worker 在页面未打开时
+ * 响应 pushsubscriptionchange、自行重新订阅并通知服务端更新端点。
+ */
+export async function saveSwContext(auth: ClientAuth, vapidPublicKey: string): Promise<void> {
+  const db = await openPwaDb();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(PWA_STORE, "readwrite");
+      const store = tx.objectStore(PWA_STORE);
+      store.put({ clientId: auth.clientId, token: auth.token }, "clientAuth");
+      store.put(vapidPublicKey, "vapidPublicKey");
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error("写入 Service Worker 上下文失败"));
+      tx.onabort = () => reject(tx.error ?? new Error("写入 Service Worker 上下文中止"));
+    });
+  } finally {
+    db.close();
+  }
 }
 
 let swRegisterPromise: Promise<ServiceWorkerRegistration | null> | null = null;
@@ -127,6 +168,13 @@ export async function ensurePushSubscription(): Promise<PushSubscriptionPayload>
   await registerServiceWorker();
   const reg = await navigator.serviceWorker.ready;
   const { publicKey } = await api.pushVapidPublicKey();
+  // SW 无页面上下文时也需要 token 与 VAPID 公钥来恢复订阅。
+  try {
+    const auth = await ensureClientAuth();
+    await saveSwContext(auth, publicKey);
+  } catch (err) {
+    console.warn("保存 Service Worker 推送上下文失败", err);
+  }
   let subscription = await reg.pushManager.getSubscription();
   if (subscription) {
     const currentKey = subscription.options.applicationServerKey

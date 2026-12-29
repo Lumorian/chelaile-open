@@ -83,7 +83,7 @@ export async function nearbyStations(ctx: RequestContext, cityId: string, lat: n
 }
 
 export async function stationDetail(ctx: RequestContext, cityId: string, physicalStId: string, stnName: string) {
-  return wrap(ctx, `station:${physicalStId}:${stnName}`, TTL.station, () =>
+  return wrap(ctx, `station:${cityId}:${physicalStId}:${stnName}`, TTL.station, () =>
     ctx.client.getStationDetail(physicalStId, stnName, cityId)
   );
 }
@@ -99,7 +99,17 @@ export interface LineDetailParams {
 }
 
 export async function lineDetail(ctx: RequestContext, cityId: string, p: LineDetailParams) {
-  return wrap(ctx, `detail:${p.lineId}:${p.targetOrder}`, TTL.detail, () =>
-    ctx.client.getLineDetail({ ...p, cityId })
-  );
+  // 缓存 key 必须包含城市与方向：同一 lineId 的上下行、不同城市可能复用编号。
+  const key = [
+    "detail",
+    cityId,
+    p.direction,
+    p.lineId,
+    p.targetOrder,
+    p.lineName,
+    p.stationName,
+    p.nextStationName,
+    p.lineNo ?? ""
+  ].join(":");
+  return wrap(ctx, key, TTL.detail, () => ctx.client.getLineDetail({ ...p, cityId }));
 }

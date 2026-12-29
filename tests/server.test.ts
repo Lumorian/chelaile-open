@@ -1,0 +1,348 @@
+/**
+ * 服务端 HTTP 层集成测试（离线）：鉴权、归属校验、限流、日志脱敏、推送测试不回显。
+ */
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createECDH, randomBytes } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import type { ChelaileClient } from "../packages/protocol/src/index.ts";
+import { createApp } from "../packages/server/src/app.ts";
+import { ReminderStore } from "../packages/server/src/reminders.ts";
+import { generateVapidKeys, toBase64Url } from "../packages/server/src/webpush.ts";
+import type { PushSendResult } from "../packages/server/src/webpush.ts";
+
+function makeSubscription(suffix = "device-1") {
+  const ecdh = createECDH("prime256v1");
+  ecdh.generateKeys();
+  const p256dh = toBase64Url(ecdh.getPublicKey());
+  const auth = randomBytes(16).toString("base64url");
+  return {
+    endpoint: `https://fcm.googleapis.com/send/${suffix}`,
+    keys: { p256dh, auth }
+  };
+}
+
+function makePayload(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    clientId: "spoofed-client",
+    subscription: makeSubscription(),
+    lineId: "line-38",
+    lineName: "38路",
+    cityId: "006",
+    direction: 1,
+    stationName: "人民广场",
+    nextStationName: "下一站",
+    stationOrder: 5,
+    advance: 1,
+    kind: "alight",
+    ttlMinutes: 60,
+    ...overrides
+  };
+}
+
+async function startApp(options: {
+  logger?: (msg: string) => void;
+  sendPush?: (sub: unknown, msg: unknown, vapid: unknown) => Promise<PushSendResult>;
+  rateLimits?: Record<string, { limit: number; windowMs: number }>;
+  store?: ReminderStore;
+  webDist?: string;
+  client?: ChelaileClient;
+}) {
+  const dir = await mkdtemp(join(tmpdir(), "chelaile-http-"));
+  const store = options.store ?? new ReminderStore(join(dir, "reminders.json"));
+  if (!options.store) await store.load();
+  const app = createApp({
+    store,
+    vapid: { ...generateVapidKeys(), subject: "mailto:test@example.com" },
+    authSecret: "test-auth-secret-at-least-16-chars",
+    client: options.client ?? ({} as unknown as ChelaileClient),
+    webDist: options.webDist ?? dir,
+    logger: options.logger ?? (() => {}),
+    logEnabled: true,
+    rateLimits: options.rateLimits as never,
+    sendPush: options.sendPush as never
+  });
+  await new Promise<void>((resolve) => app.server.listen(0, "127.0.0.1", resolve));
+  const address = app.server.address();
+  if (!address || typeof address === "string") throw new Error("服务未监听端口");
+  const base = `http://127.0.0.1:${address.port}`;
+  const close = async () => {
+    app.server.closeAllConnections?.();
+    await new Promise<void>((resolve, reject) =>
+      app.server.close((err) => (err ? reject(err) : resolve()))
+    );
+    await rm(dir, { recursive: true, force: true });
+  };
+  return { app, store, base, close };
+}
+
+async function register(base: string): Promise<{ clientId: string; token: string }> {
+  const res = await fetch(base + "/api/client/register", { method: "POST" });
+  assert.equal(res.status, 201);
+  const json = (await res.json()) as { ok: boolean; data: { clientId: string; token: string } };
+  assert.equal(json.ok, true);
+  return json.data;
+}
+
+test("HTTP 鉴权：匿名拒绝、token 归属优先于请求体 clientId、不能访问/删除他人提醒", async () => {
+  const ctx = await startApp({});
+  try {
+    const anonymous = await fetch(ctx.base + "/api/reminders");
+    assert.equal(anonymous.status, 401);
+    const anonymousPost = await fetch(ctx.base + "/api/reminders", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(makePayload())
+    });
+    assert.equal(anonymousPost.status, 401);
+    const badToken = await fetch(ctx.base + "/api/reminders", {
+      headers: { Authorization: "Bearer not-a-valid-token" }
+    });
+    assert.equal(badToken.status, 401);
+
+    const a = await register(ctx.base);
+    const b = await register(ctx.base);
+    assert.match(a.clientId, /^c-[0-9a-f]{32}$/);
+    assert.notEqual(a.token, b.token);
+
+    const createdRes = await fetch(ctx.base + "/api/reminders", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + a.token },
+      body: JSON.stringify(makePayload({ clientId: b.clientId }))
+    });
+    assert.equal(createdRes.status, 201);
+    const created = (await createdRes.json()) as { ok: boolean; data: { reminder: Record<string, unknown> } };
+    assert.equal(created.ok, true);
+    assert.equal(ctx.store.reminders.length, 1);
+    assert.equal(ctx.store.reminders[0].clientId, a.clientId, "必须使用 token 归属，忽略伪造 clientId");
+    assert.notEqual(ctx.store.reminders[0].clientId, b.clientId);
+    assert.equal("clientId" in created.data.reminder, false);
+    assert.equal("subscription" in created.data.reminder, false);
+    const reminderId = created.data.reminder.id as string;
+
+    const listA = await fetch(ctx.base + "/api/reminders", {
+      headers: { Authorization: "Bearer " + a.token }
+    });
+    const listAJson = (await listA.json()) as { data: { reminders: Record<string, unknown>[] } };
+    assert.equal(listAJson.data.reminders.length, 1);
+    assert.equal("clientId" in listAJson.data.reminders[0], false);
+    assert.equal("subscription" in listAJson.data.reminders[0], false);
+
+    const listB = await fetch(ctx.base + "/api/reminders", {
+      headers: { Authorization: "Bearer " + b.token }
+    });
+    const listBJson = (await listB.json()) as { data: { reminders: Record<string, unknown>[] } };
+    assert.equal(listBJson.data.reminders.length, 0);
+
+    const deleteByB = await fetch(ctx.base + "/api/reminders/" + reminderId, {
+      method: "DELETE",
+      headers: { Authorization: "Bearer " + b.token }
+    });
+    assert.equal(deleteByB.status, 404);
+    assert.equal(ctx.store.reminders.length, 1);
+
+    const deleteByA = await fetch(ctx.base + "/api/reminders/" + reminderId, {
+      method: "DELETE",
+      headers: { Authorization: "Bearer " + a.token }
+    });
+    assert.equal(deleteByA.status, 200);
+    assert.equal(ctx.store.reminders.length, 0);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("HTTP 订阅轮换：需要 token，只更新该客户端匹配 oldEndpoint 的提醒", async () => {
+  const ctx = await startApp({});
+  try {
+    const a = await register(ctx.base);
+    const oldSub = makeSubscription("old-a");
+    const createRes = await fetch(ctx.base + "/api/reminders", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + a.token },
+      body: JSON.stringify(makePayload({ subscription: oldSub }))
+    });
+    assert.equal(createRes.status, 201);
+
+    const newSub = makeSubscription("new-a");
+    const noAuth = await fetch(ctx.base + "/api/push/refresh-subscription", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ subscription: newSub })
+    });
+    assert.equal(noAuth.status, 401);
+
+    const mismatch = await fetch(ctx.base + "/api/push/refresh-subscription", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + a.token },
+      body: JSON.stringify({ subscription: newSub, oldEndpoint: "https://fcm.googleapis.com/send/other" })
+    });
+    const mismatchJson = (await mismatch.json()) as { data: { updated: number } };
+    assert.equal(mismatch.status, 200);
+    assert.equal(mismatchJson.data.updated, 0);
+    assert.equal(ctx.store.reminders[0].subscription.endpoint, oldSub.endpoint);
+
+    const ok = await fetch(ctx.base + "/api/push/refresh-subscription", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + a.token },
+      body: JSON.stringify({ subscription: newSub, oldEndpoint: oldSub.endpoint })
+    });
+    const okJson = (await ok.json()) as { data: { updated: number } };
+    assert.equal(ok.status, 200);
+    assert.equal(okJson.data.updated, 1);
+    assert.equal(ctx.store.reminders[0].subscription.endpoint, newSub.endpoint);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("HTTP /api/push/test：需鉴权、限流、失败不回显上游状态/订阅状态", async () => {
+  let sendCalls = 0;
+  const ctx = await startApp({
+    sendPush: async () => {
+      sendCalls += 1;
+      return { ok: false, status: 502, error: "upstream internal detail" };
+    }
+  });
+  try {
+    const noAuth = await fetch(ctx.base + "/api/push/test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(makeSubscription())
+    });
+    assert.equal(noAuth.status, 401);
+    assert.equal(sendCalls, 0);
+
+    const creds = await register(ctx.base);
+    const res = await fetch(ctx.base + "/api/push/test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + creds.token },
+      body: JSON.stringify(makeSubscription())
+    });
+    assert.equal(res.status, 502);
+    assert.equal(sendCalls, 1);
+    const text = await res.text();
+    assert.equal(text.includes("pushServiceStatus"), false);
+    assert.equal(text.includes("upstream internal detail"), false);
+    assert.deepEqual(JSON.parse(text), { ok: false, error: "推送服务请求失败，请稍后再试" });
+  } finally {
+    await ctx.close();
+  }
+
+  const goneCtx = await startApp({
+    sendPush: async () => ({ ok: false, status: 410, gone: true, error: "gone" })
+  });
+  try {
+    const creds = await register(goneCtx.base);
+    const res = await fetch(goneCtx.base + "/api/push/test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + creds.token },
+      body: JSON.stringify(makeSubscription())
+    });
+    assert.equal(res.status, 410);
+    assert.deepEqual(await res.json(), { ok: false, error: "推送订阅已失效，请重新开启通知" });
+  } finally {
+    await goneCtx.close();
+  }
+});
+
+test("HTTP 限流：写接口超过限制返回 429 与 Retry-After", async () => {
+  const ctx = await startApp({
+    rateLimits: { write: { limit: 2, windowMs: 60_000 } }
+  });
+  try {
+    const creds = await register(ctx.base);
+    for (let i = 0; i < 2; i += 1) {
+      const res = await fetch(ctx.base + "/api/reminders", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer " + creds.token },
+        body: JSON.stringify(makePayload({ stationOrder: i + 1 }))
+      });
+      assert.equal(res.status, 201);
+    }
+    const limited = await fetch(ctx.base + "/api/reminders", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + creds.token },
+      body: JSON.stringify(makePayload({ stationOrder: 3 }))
+    });
+    assert.equal(limited.status, 429);
+    assert.ok(Number(limited.headers.get("Retry-After")) >= 1);
+    assert.deepEqual(await limited.json(), { ok: false, error: "请求过于频繁，请稍后再试" });
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("HTTP 日志脱敏：只记录 pathname，不记录 query/token/Authorization", async () => {
+  const logs: string[] = [];
+  const ctx = await startApp({ logger: (msg) => logs.push(msg) });
+  try {
+    const creds = await register(ctx.base);
+    const res = await fetch(
+      ctx.base + "/api/reminders?clientId=secret-client&access_token=" + encodeURIComponent(creds.token),
+      { headers: { Authorization: "Bearer " + creds.token } }
+    );
+    assert.equal(res.status, 200);
+    assert.ok(logs.length > 0, "应产生访问日志");
+    const joined = logs.join("\n");
+    assert.equal(joined.includes("secret-client"), false);
+    assert.equal(joined.includes(creds.token), false);
+    assert.equal(joined.includes("Bearer"), false);
+    assert.match(joined, /^GET \/api\/reminders 200 \d+ms$/m);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("HTTP 线路详情缓存：key 区分城市与方向，同一请求命中缓存", async () => {
+  const calls: Array<Record<string, unknown>> = [];
+  const fakeClient = {
+    getLineDetail: async (params: Record<string, unknown>) => {
+      calls.push(params);
+      return {
+        line: { lineId: params.lineId, name: params.lineName, startSn: "A", endSn: "B" },
+        stations: [],
+        buses: [{ order: 2, distanceToSc: 100 }],
+        targetOrder: Number(params.targetOrder) || 0
+      };
+    }
+  } as unknown as ChelaileClient;
+  const ctx = await startApp({ client: fakeClient });
+  try {
+    const query = (cityId: string, direction: number) =>
+      `/api/line/L1/detail?cityId=${cityId}&lineName=38&direction=${direction}&stationName=A&nextStationName=B&targetOrder=0`;
+    const first = await fetch(ctx.base + query("006", 0));
+    assert.equal(first.status, 200);
+    const firstJson = (await first.json()) as { cached: boolean };
+    assert.equal(firstJson.cached, false);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].cityId, "006");
+    assert.equal(calls[0].direction, "0");
+
+    // 完全相同请求命中缓存
+    const hit = await fetch(ctx.base + query("006", 0));
+    const hitJson = (await hit.json()) as { cached: boolean };
+    assert.equal(hitJson.cached, true);
+    assert.equal(calls.length, 1);
+
+    // 相反方向不得复用缓存
+    const opposite = await fetch(ctx.base + query("006", 1));
+    assert.equal(opposite.status, 200);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].direction, "1");
+    const oppositeJson = (await opposite.json()) as { cached: boolean };
+    assert.equal(oppositeJson.cached, false);
+
+    // 不同城市不得复用缓存
+    const otherCity = await fetch(ctx.base + query("010", 1));
+    assert.equal(otherCity.status, 200);
+    assert.equal(calls.length, 3);
+    assert.equal(calls[2].cityId, "010");
+    const otherCityJson = (await otherCity.json()) as { cached: boolean };
+    assert.equal(otherCityJson.cached, false);
+  } finally {
+    await ctx.close();
+  }
+});

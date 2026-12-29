@@ -1,5 +1,5 @@
 /* 车来了 · 开放版 Service Worker：应用壳缓存 + Web Push 通知 */
-const CACHE_NAME = "chelaile-shell-v1";
+const CACHE_NAME = "chelaile-shell-v2";
 const APP_SHELL = [
   "/",
   "/index.html",
@@ -108,11 +108,128 @@ self.addEventListener("message", (event) => {
   if (event.data && event.data.type === "SKIP_WAITING") self.skipWaiting();
 });
 
-// 浏览器更新了推送订阅时，通知页面重新同步（由页面重新创建提醒以更新订阅）。
+// ---------- 推送订阅轮换：无页面打开时也由 SW 自行恢复并更新服务端 ----------
+const PWA_DB_NAME = "chelaile-pwa";
+const PWA_DB_VERSION = 1;
+const PWA_STORE = "kv";
+
+function openPwaDb() {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === "undefined") {
+      reject(new Error("IndexedDB 不可用"));
+      return;
+    }
+    const request = indexedDB.open(PWA_DB_NAME, PWA_DB_VERSION);
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      if (!db.objectStoreNames.contains(PWA_STORE)) db.createObjectStore(PWA_STORE);
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error || new Error("IndexedDB 打开失败"));
+  });
+}
+
+function kvGet(key) {
+  return openPwaDb().then(
+    (db) =>
+      new Promise((resolve, reject) => {
+        const tx = db.transaction(PWA_STORE, "readonly");
+        const request = tx.objectStore(PWA_STORE).get(key);
+        let value;
+        request.onsuccess = () => {
+          value = request.result;
+        };
+        tx.oncomplete = () => {
+          db.close();
+          resolve(value);
+        };
+        tx.onerror = () => {
+          db.close();
+          reject(tx.error || request.error || new Error("读取失败"));
+        };
+        tx.onabort = () => {
+          db.close();
+          reject(tx.error || new Error("读取中止"));
+        };
+      })
+  );
+}
+
+function urlBase64ToUint8Array(value) {
+  const padding = "=".repeat((4 - (value.length % 4)) % 4);
+  const base64 = (value + padding).replace(/-/g, "+").replace(/_/g, "/");
+  const raw = atob(base64);
+  const bytes = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i += 1) bytes[i] = raw.charCodeAt(i);
+  return bytes;
+}
+
+function notifyClients(message) {
+  return self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clients) => {
+    for (const client of clients) client.postMessage(message);
+  });
+}
+
+async function handlePushSubscriptionChange(event) {
+  const oldEndpoint = event.oldSubscription && event.oldSubscription.endpoint;
+  let newSubscription = event.newSubscription || null;
+  const clientAuth = await kvGet("clientAuth");
+  const vapidPublicKey = await kvGet("vapidPublicKey");
+  if (
+    !clientAuth ||
+    typeof clientAuth.token !== "string" ||
+    !clientAuth.token ||
+    typeof vapidPublicKey !== "string" ||
+    !vapidPublicKey
+  ) {
+    await notifyClients({ type: "pushsubscriptionchange", synced: false });
+    return;
+  }
+
+  if (!newSubscription) {
+    const reg = self.registration;
+    const existing = await reg.pushManager.getSubscription();
+    if (existing && (!oldEndpoint || existing.endpoint !== oldEndpoint)) {
+      newSubscription = existing;
+    } else {
+      if (existing) {
+        try {
+          await existing.unsubscribe();
+        } catch {
+          // ignore
+        }
+      }
+      newSubscription = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(vapidPublicKey)
+      });
+    }
+  }
+
+  const json = typeof newSubscription.toJSON === "function" ? newSubscription.toJSON() : {};
+  const endpoint = json.endpoint || newSubscription.endpoint;
+  const p256dh = json.keys && json.keys.p256dh;
+  const authKey = json.keys && json.keys.auth;
+  if (!endpoint || !p256dh || !authKey) throw new Error("新推送订阅缺少密钥");
+
+  const payload = { subscription: { endpoint, keys: { p256dh, auth: authKey } } };
+  if (oldEndpoint) payload.oldEndpoint = oldEndpoint;
+  const response = await fetch("/api/push/refresh-subscription", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: "Bearer " + clientAuth.token
+    },
+    body: JSON.stringify(payload)
+  });
+  if (!response.ok) throw new Error("更新服务端推送订阅失败（" + response.status + "）");
+  await notifyClients({ type: "pushsubscriptionchange", synced: true });
+}
+
 self.addEventListener("pushsubscriptionchange", (event) => {
   event.waitUntil(
-    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clients) => {
-      for (const client of clients) client.postMessage({ type: "pushsubscriptionchange" });
-    })
+    handlePushSubscriptionChange(event).catch(() =>
+      notifyClients({ type: "pushsubscriptionchange", synced: false })
+    )
   );
 });

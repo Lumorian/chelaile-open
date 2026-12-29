@@ -23,6 +23,7 @@ import {
   encryptPushPayload,
   fromBase64Url,
   generateVapidKeys,
+  isAllowedPushEndpoint,
   sendPush,
   toBase64Url
 } from "../packages/server/src/webpush.ts";
@@ -43,7 +44,7 @@ function makeUaKeys() {
 function makeSubscription() {
   const { p256dh, auth } = makeUaKeys();
   return {
-    endpoint: "https://push.example.test/send/device-1",
+    endpoint: "https://fcm.googleapis.com/send/device-1",
     keys: { p256dh, auth }
   };
 }
@@ -163,7 +164,7 @@ test("evaluateReminder：负数 advance 视为 0，distance 兜底字段与缺�
 test("validateSubscription / validateReminderInput：合法与非法输入", () => {
   const raw = makeRawInput();
   const sub = validateSubscription(raw.subscription);
-  assert.equal(sub.endpoint, "https://push.example.test/send/device-1");
+  assert.equal(sub.endpoint, "https://fcm.googleapis.com/send/device-1");
 
   const parsed = validateReminderInput(raw);
   assert.equal(parsed.direction, 0);
@@ -237,13 +238,13 @@ test("ReminderStore：去重更新、数量上限、删除鉴权、列表排序�
     const oldEndpoint = second.subscription.endpoint;
     second.status = "error";
     second.lastError = "旧错误";
-    const replacement = { endpoint: "https://push.example.test/send/new-device", keys: makeSubscription().keys };
+    const replacement = { endpoint: "https://fcm.googleapis.com/send/new-device", keys: makeSubscription().keys };
     assert.equal(store.updateSubscription("client-b", replacement), 1);
     assert.equal(otherClient.subscription.endpoint, replacement.endpoint);
     assert.equal(store.updateSubscription("client-a", replacement), listed.length);
     assert.equal(second.status, "active");
     assert.equal(second.lastError, undefined);
-    const noMatch = { endpoint: "https://push.example.test/send/none", keys: replacement.keys };
+    const noMatch = { endpoint: "https://fcm.googleapis.com/send/none", keys: replacement.keys };
     assert.equal(store.updateSubscription("client-a", noMatch, oldEndpoint), 0);
     assert.equal(second.subscription.endpoint, replacement.endpoint);
 
@@ -327,7 +328,7 @@ test("ReminderEngine：触发成功→fired、只推送一次、失败重试、4
   });
 
   const record = store.add(makeInput({ endpoint: undefined } as Partial<ReminderInput>), now);
-  record.subscription.endpoint = "https://push.example.test/send/one";
+  record.subscription.endpoint = "https://fcm.googleapis.com/send/one";
   engine.start(60_000);
   engine.stop();
 
@@ -354,7 +355,7 @@ test("ReminderEngine：触发成功→fired、只推送一次、失败重试、4
 
   // 失败重试：首次失败保留 active + lastError，重试间隔内不重复检查
   const retryRecord = store.add(makeInput({ stationOrder: 11, advance: 2 }), now);
-  retryRecord.subscription.endpoint = "https://push.example.test/send/two";
+  retryRecord.subscription.endpoint = "https://fcm.googleapis.com/send/two";
   sendBehavior = "fail-once";
   sendAttempts = 0;
   busResult = [fakeBus({ order: 10 })];
@@ -383,7 +384,7 @@ test("ReminderEngine：触发成功→fired、只推送一次、失败重试、4
 
   // 410 gone → expired
   const goneRecord = store.add(makeInput({ stationOrder: 12, advance: 1 }), now);
-  goneRecord.subscription.endpoint = "https://push.example.test/send/three";
+  goneRecord.subscription.endpoint = "https://fcm.googleapis.com/send/three";
   sendBehavior = "gone";
   busResult = [fakeBus({ order: 11 })];
   checkCalls = 0;
@@ -394,7 +395,7 @@ test("ReminderEngine：触发成功→fired、只推送一次、失败重试、4
 
   // 检查异常：保留 active、记录 lastError、不调用发送、不进入发送重试冷却
   const errorRecord = store.add(makeInput({ stationOrder: 13, advance: 1 }), now);
-  errorRecord.subscription.endpoint = "https://push.example.test/send/four";
+  errorRecord.subscription.endpoint = "https://fcm.googleapis.com/send/four";
   checkError = new Error("上游接口超时");
   busResult = [fakeBus({ order: 12 })];
   sendBehavior = "ok";
@@ -418,9 +419,9 @@ test("ReminderEngine：触发成功→fired、只推送一次、失败重试、4
 
   // 过期 active 被打成 expired 保留 24h；超 24h 的旧记录被清理
   const expiring = store.add(makeInput({ stationOrder: 14, advance: 1, ttlMinutes: 1 }), now - 2 * 60_000);
-  expiring.subscription.endpoint = "https://push.example.test/send/five";
+  expiring.subscription.endpoint = "https://fcm.googleapis.com/send/five";
   const stale = store.add(makeInput({ stationOrder: 15, advance: 1, ttlMinutes: 1 }), now - 26 * 3600_000);
-  stale.subscription.endpoint = "https://push.example.test/send/six";
+  stale.subscription.endpoint = "https://fcm.googleapis.com/send/six";
   const beforePruneLength = store.reminders.length;
   await engine.tick();
   assert.equal(store.reminders.some((r) => r.id === expiring.id), true);
@@ -436,7 +437,7 @@ test("WebPush：VAPID 密钥生成、JWT 头与 ES256 验签", () => {
   assert.equal(fromBase64Url(keys.publicKey)[0], 0x04);
   assert.equal(fromBase64Url(keys.privateKey).length, 32);
 
-  const endpoint = "https://push.example.test/send/abc";
+  const endpoint = "https://fcm.googleapis.com/send/abc";
   const nowMs = 1_700_000_000_000;
   const vapid = { ...keys, subject: "mailto:admin@example.com" };
   const headers = buildVapidHeaders(vapid, endpoint, nowMs, 1234);
@@ -449,7 +450,7 @@ test("WebPush：VAPID 密钥生成、JWT 头与 ES256 验签", () => {
   const decodedHeader = JSON.parse(fromBase64Url(parts[0]).toString("utf8"));
   assert.deepEqual(decodedHeader, { typ: "JWT", alg: "ES256" });
   const claims = JSON.parse(fromBase64Url(parts[1]).toString("utf8"));
-  assert.equal(claims.aud, "https://push.example.test");
+  assert.equal(claims.aud, "https://fcm.googleapis.com");
   assert.equal(claims.sub, "mailto:admin@example.com");
   assert.equal(claims.exp, Math.floor(nowMs / 1000) + 12 * 3600);
   const pub = fromBase64Url(keys.publicKey);
@@ -500,7 +501,7 @@ test("sendPush：构建请求头、加密经解密、状态码映射与异常处
   const vapid = { ...generateVapidKeys(), subject: "https://example.com" };
   const ua = makeUaKeys();
   const subscription = {
-    endpoint: "https://push.example.test/send/xyz",
+    endpoint: "https://fcm.googleapis.com/send/xyz",
     keys: { p256dh: ua.p256dh, auth: ua.auth }
   };
   const message: PushMessage = { title: "t", body: "b", url: "/#/line/x", tag: "tag-1" };
@@ -513,6 +514,7 @@ test("sendPush：构建请求头、加密经解密、状态码映射与异常处
   assert.deepEqual(result, { ok: true, status: 201 });
   assert.equal(captured!.url, subscription.endpoint);
   assert.equal(captured!.init?.method, "POST");
+  assert.equal(captured!.init?.redirect, "manual");
   const headers = captured!.init?.headers as Record<string, string>;
   assert.equal(headers["Content-Encoding"], "aes128gcm");
   assert.equal(headers["Content-Type"], "application/octet-stream");
@@ -533,7 +535,7 @@ test("sendPush：构建请求头、加密经解密、状态码映射与异常处
     assert.match(res.error ?? "", new RegExp(String(status)));
   }
 
-  const badProtocol = await sendPush({ ...subscription, endpoint: "http://push.example.test/x" }, message, vapid, { fetchImpl: okFetch });
+  const badProtocol = await sendPush({ ...subscription, endpoint: "http://fcm.googleapis.com/x" }, message, vapid, { fetchImpl: okFetch });
   assert.equal(badProtocol.ok, false);
   assert.equal(badProtocol.status, 0);
   const badUrl = await sendPush({ ...subscription, endpoint: "not-a-url" }, message, vapid, { fetchImpl: okFetch });
@@ -575,6 +577,107 @@ test("loadOrCreateVapid：首次生成并持久化，二次读取复用，环境
       VAPID_PUBLIC_KEY: "abc",
       VAPID_PRIVATE_KEY: generated.privateKey
     }));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Push 安全：端点白名单拒绝任意主机、带凭证/非 443 端口与重定向", async () => {
+  for (const endpoint of [
+    "https://evil.example.com/push",
+    "https://fcm.googleapis.com.evil.com/push",
+    "https://user:pass@fcm.googleapis.com/push",
+    "https://fcm.googleapis.com:8443/push",
+    "http://fcm.googleapis.com/push"
+  ]) {
+    assert.equal(isAllowedPushEndpoint(endpoint), false, endpoint);
+  }
+  for (const endpoint of [
+    "https://fcm.googleapis.com/fcm/send/abc",
+    "https://updates.push.services.mozilla.com/wpush/v2/abc",
+    "https://web.push.apple.com/abc",
+    "https://wns2-sg2p.notify.windows.com/w/abc"
+  ]) {
+    assert.equal(isAllowedPushEndpoint(endpoint), true, endpoint);
+  }
+
+  const vapid = { ...generateVapidKeys(), subject: "https://example.com" };
+  const ua = makeUaKeys();
+  const subscription = {
+    endpoint: "https://fcm.googleapis.com/send/redirect",
+    keys: { p256dh: ua.p256dh, auth: ua.auth }
+  };
+  const message: PushMessage = { title: "t", body: "b", url: "/#/settings", tag: "t" };
+  let called = false;
+  const redirectResult = await sendPush(subscription, message, vapid, {
+    fetchImpl: async () => {
+      called = true;
+      return new Response("", { status: 307, headers: { Location: "http://127.0.0.1/admin" } });
+    }
+  });
+  assert.equal(called, true, "白名单端点允许发起请求");
+  assert.equal(redirectResult.ok, false);
+  assert.equal(redirectResult.status, 307);
+  assert.match(redirectResult.error ?? "", /重定向/);
+
+  let fetchCalled = false;
+  const blocked = await sendPush(
+    { ...subscription, endpoint: "https://evil.example.com/push" },
+    message,
+    vapid,
+    { fetchImpl: async () => { fetchCalled = true; return new Response("", { status: 200 }); } }
+  );
+  assert.equal(fetchCalled, false, "非白名单端点不得发起请求");
+  assert.equal(blocked.ok, false);
+  assert.match(blocked.error ?? "", /白名单/);
+
+  // 明文上限 3993 字节
+  const ua2 = makeUaKeys();
+  assert.doesNotThrow(() => encryptPushPayload("x".repeat(3993), ua2.p256dh, ua2.auth));
+  assert.throws(() => encryptPushPayload("x".repeat(3994), ua2.p256dh, ua2.auth), /3993/);
+});
+
+test("ReminderStore：全局上限与 prune 仅状态变化也报告 dirty", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "chelaile-reminders-global-"));
+  const file = join(dir, "reminders.json");
+  try {
+    const store = new ReminderStore(file, { maxActiveTotal: 2 });
+    await store.load();
+    const t0 = 1_700_000_000_000;
+    store.add(makeInput({ clientId: "client-a", stationOrder: 1 }), t0);
+    store.add(makeInput({ clientId: "client-b", stationOrder: 2 }), t0);
+    assert.throws(
+      () => store.add(makeInput({ clientId: "client-c", stationOrder: 3 }), t0),
+      /上限/
+    );
+
+    // 状态 flipped active->expired 且仍在 24h 保留期：数组长度不变，但必须返回 true
+    const now = t0 + 61 * 60_000;
+    assert.equal(store.reminders.length, 2);
+    assert.equal(store.prune(now), true);
+    assert.ok(store.reminders.every((r) => r.status === "expired"));
+    assert.equal(store.prune(now), false);
+
+    // 过期后新增不再占用 active 名额
+    const replacement = store.add(makeInput({ clientId: "client-c", stationOrder: 3 }), now);
+    assert.equal(replacement.status, "active");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("loadOrCreateVapid：只配置一半环境变量时明确报错", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "chelaile-vapid-half-"));
+  try {
+    const keys = generateVapidKeys();
+    await assert.rejects(
+      () => loadOrCreateVapid(join(dir, "a.json"), { VAPID_PUBLIC_KEY: keys.publicKey }),
+      /同时配置/
+    );
+    await assert.rejects(
+      () => loadOrCreateVapid(join(dir, "b.json"), { VAPID_PRIVATE_KEY: keys.privateKey }),
+      /同时配置/
+    );
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

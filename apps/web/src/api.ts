@@ -33,6 +33,84 @@ export class ApiClientError extends Error {
 }
 
 const BASE = (import.meta.env.VITE_API_BASE as string | undefined) ?? "";
+const AUTH_KEY = "chelaile.clientAuth";
+
+export interface ClientAuth {
+  clientId: string;
+  token: string;
+}
+
+let cachedAuth: ClientAuth | null = null;
+let authLoaded = false;
+let registerPromise: Promise<ClientAuth> | null = null;
+
+function loadClientAuth(): ClientAuth | null {
+  if (authLoaded) return cachedAuth;
+  authLoaded = true;
+  try {
+    const raw = localStorage.getItem(AUTH_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<ClientAuth> | null;
+    if (parsed && typeof parsed.clientId === "string" && typeof parsed.token === "string" && parsed.clientId && parsed.token) {
+      cachedAuth = { clientId: parsed.clientId, token: parsed.token };
+    }
+  } catch {
+    // 损坏或不可用
+  }
+  return cachedAuth;
+}
+
+function saveClientAuth(auth: ClientAuth): void {
+  cachedAuth = auth;
+  authLoaded = true;
+  try {
+    localStorage.setItem(AUTH_KEY, JSON.stringify(auth));
+  } catch {
+    // 隐私模式忽略持久化，仍保留内存 token
+  }
+}
+
+/** 清除本地客户端凭证（下次请求会重新注册）。 */
+export function clearClientAuth(): void {
+  cachedAuth = null;
+  authLoaded = true;
+  try {
+    localStorage.removeItem(AUTH_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export function getClientAuth(): ClientAuth | null {
+  return loadClientAuth();
+}
+
+interface RequestOptions {
+  auth?: boolean;
+  retried?: boolean;
+}
+
+async function registerClient(): Promise<ClientAuth> {
+  const data = await request<ClientAuth>("POST", "/api/client/register", {}, undefined, { auth: false });
+  if (!data || typeof data.clientId !== "string" || typeof data.token !== "string" || !data.clientId || !data.token) {
+    throw new ApiClientError("客户端注册响应无效", 500);
+  }
+  const auth = { clientId: data.clientId, token: data.token };
+  saveClientAuth(auth);
+  return auth;
+}
+
+/** 确保已有服务端签发的客户端 token；首次使用时自动注册。 */
+export async function ensureClientAuth(): Promise<ClientAuth> {
+  const existing = loadClientAuth();
+  if (existing) return existing;
+  if (!registerPromise) {
+    registerPromise = registerClient().finally(() => {
+      registerPromise = null;
+    });
+  }
+  return registerPromise;
+}
 
 let demoEnabled = false;
 
@@ -51,19 +129,21 @@ async function request<T>(
   method: "GET" | "POST" | "DELETE",
   path: string,
   params: Record<string, string | number | undefined> = {},
-  payload?: unknown
+  payload?: unknown,
+  options: RequestOptions = {}
 ): Promise<T> {
   const qs = new URLSearchParams();
   for (const [k, v] of Object.entries(params)) {
     if (v !== undefined && v !== null && v !== "") qs.set(k, String(v));
   }
   const url = BASE + path + (qs.toString() ? "?" + qs.toString() : "");
+  const auth = options.auth ? await ensureClientAuth() : null;
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (payload !== undefined) headers["Content-Type"] = "application/json";
+  if (auth) headers.Authorization = `Bearer ${auth.token}`;
   const res = await fetch(url, {
     method,
-    headers: {
-      Accept: "application/json",
-      ...(payload !== undefined ? { "Content-Type": "application/json" } : {})
-    },
+    headers,
     body: payload !== undefined ? JSON.stringify(payload) : undefined
   });
   const text = await res.text();
@@ -71,22 +151,39 @@ async function request<T>(
   try {
     body = JSON.parse(text) as Envelope<T>;
   } catch {
+    if (options.auth && res.status === 401 && !options.retried) {
+      clearClientAuth();
+      return request<T>(method, path, params, payload, { auth: true, retried: true });
+    }
     throw new ApiClientError("服务返回了非 JSON 内容（" + res.status + "）", res.status);
+  }
+  // 服务端签名密钥轮换或本地凭证损坏：重新注册一次并重试。
+  if (options.auth && res.status === 401 && !options.retried) {
+    clearClientAuth();
+    return request<T>(method, path, params, payload, { auth: true, retried: true });
   }
   if (!res.ok || body.ok === false) throw new ApiClientError(body.error ?? "请求失败", res.status);
   return body.data;
 }
 
-async function get<T>(path: string, params: Record<string, string | number | undefined> = {}): Promise<T> {
-  return request<T>("GET", path, params);
+async function get<T>(
+  path: string,
+  params: Record<string, string | number | undefined> = {},
+  options: RequestOptions = {}
+): Promise<T> {
+  return request<T>("GET", path, params, undefined, options);
 }
 
-async function post<T>(path: string, payload: unknown): Promise<T> {
-  return request<T>("POST", path, {}, payload);
+async function post<T>(path: string, payload: unknown, options: RequestOptions = {}): Promise<T> {
+  return request<T>("POST", path, {}, payload, options);
 }
 
-async function del<T>(path: string, params: Record<string, string | number | undefined> = {}): Promise<T> {
-  return request<T>("DELETE", path, params);
+async function del<T>(
+  path: string,
+  params: Record<string, string | number | undefined> = {},
+  options: RequestOptions = {}
+): Promise<T> {
+  return request<T>("DELETE", path, params, undefined, options);
 }
 
 export interface LocateResult {
@@ -120,7 +217,6 @@ export interface ServerReminderPayload {
 }
 
 export interface CreateReminderPayload {
-  clientId: string;
   subscription: PushSubscriptionPayload;
   lineId: string;
   lineName: string;
@@ -145,19 +241,19 @@ export const api = {
   pushVapidPublicKey: () => get<{ publicKey: string; subject: string }>("/api/push/vapid-public-key"),
 
   pushTest: (subscription: PushSubscriptionPayload) =>
-    post<{ delivered: boolean; pushServiceStatus: number }>("/api/push/test", subscription),
+    post<{ delivered: boolean }>("/api/push/test", subscription, { auth: true }),
 
-  listReminders: (clientId: string) =>
-    get<{ reminders: ServerReminderPayload[] }>("/api/reminders", { clientId }),
+  listReminders: () =>
+    get<{ reminders: ServerReminderPayload[] }>("/api/reminders", {}, { auth: true }),
 
   createReminder: (payload: CreateReminderPayload) =>
-    post<{ reminder: ServerReminderPayload }>("/api/reminders", payload),
+    post<{ reminder: ServerReminderPayload }>("/api/reminders", payload, { auth: true }),
 
-  deleteReminder: (id: string, clientId: string) =>
-    del<{ removed: boolean }>("/api/reminders/" + encodeURIComponent(id), { clientId }),
+  deleteReminder: (id: string) =>
+    del<{ removed: boolean }>("/api/reminders/" + encodeURIComponent(id), {}, { auth: true }),
 
-  refreshSubscription: (payload: { clientId: string; subscription: PushSubscriptionPayload; oldEndpoint?: string }) =>
-    post<{ updated: number }>("/api/push/refresh-subscription", payload),
+  refreshSubscription: (payload: { subscription: PushSubscriptionPayload; oldEndpoint?: string }) =>
+    post<{ updated: number }>("/api/push/refresh-subscription", payload, { auth: true }),
 
   searchLines: (cityId: string, q: string, limit = 40) =>
     demoEnabled ? later(demoSearchLines(q)) : get<LineSummary[]>("/api/lines", { cityId, q, limit }),

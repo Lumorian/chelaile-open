@@ -43,6 +43,35 @@ export interface PushSendResult {
 
 const B64URL = "base64url";
 
+/**
+ * 允许的 Web Push 推送服务主机白名单。
+ * 浏览器只会把订阅端点分配到这些厂商域名；服务端主动向任意 URL 发起 POST
+ * 会构成 SSRF，所以这里只接受已知推送服务。
+ */
+const ALLOWED_PUSH_HOSTS = new Set([
+  "fcm.googleapis.com",
+  "updates.push.services.mozilla.com",
+  "push.services.mozilla.com",
+  "web.push.apple.com",
+  "notify.windows.com"
+]);
+
+export function isAllowedPushEndpoint(endpoint: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(endpoint);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== "https:") return false;
+  if (url.username || url.password) return false;
+  if (url.port && url.port !== "443") return false;
+  const host = url.hostname.toLowerCase();
+  if (ALLOWED_PUSH_HOSTS.has(host)) return true;
+  const windowsSuffix = ".notify.windows.com";
+  return host.endsWith(windowsSuffix) && host.length > windowsSuffix.length;
+}
+
 export function toBase64Url(input: Uint8Array | Buffer | string): string {
   return Buffer.from(input).toString(B64URL);
 }
@@ -133,8 +162,11 @@ export function encryptPushPayload(
   const cek = Buffer.from(hkdfSha256(ikm, salt, Buffer.from("Content-Encoding: aes128gcm\0", "utf8"), 16));
   const nonce = Buffer.from(hkdfSha256(ikm, salt, Buffer.from("Content-Encoding: nonce\0", "utf8"), 12));
 
-  const plaintext = Buffer.concat([Buffer.from(payload), Buffer.from([0x02])]);
-  if (plaintext.length > 4000) throw new Error("推送负载过大");
+  const payloadBytes = Buffer.from(payload);
+  // Push API 请求体上限 4096 字节；去掉 86 字节头部与 16 字节 GCM tag 后
+  // 明文（payload + 1 字节分隔符）最多 3994 字节，即 payload 最多 3993 字节。
+  if (payloadBytes.length > 3993) throw new Error("推送负载过大（最多 3993 字节）");
+  const plaintext = Buffer.concat([payloadBytes, Buffer.from([0x02])]);
 
   const cipher = createCipheriv("aes-128-gcm", cek, nonce);
   const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final(), cipher.getAuthTag()]);
@@ -167,6 +199,9 @@ export async function sendPush(
   } catch {
     return { ok: false, status: 0, error: "推送端点格式不正确" };
   }
+  if (!isAllowedPushEndpoint(subscription.endpoint)) {
+    return { ok: false, status: 0, error: "推送端点不在允许的推送服务白名单中" };
+  }
   let body: Buffer;
   try {
     body = encryptPushPayload(JSON.stringify(message), subscription.keys.p256dh, subscription.keys.auth).body;
@@ -186,10 +221,15 @@ export async function sendPush(
     const res = await fetchImpl(subscription.endpoint, {
       method: "POST",
       headers,
-      body: new Uint8Array(body)
+      body: new Uint8Array(body),
+      // 不跟随重定向，避免被推送服务（或中间人）307 到内网/任意地址。
+      redirect: "manual"
     });
     const status = res.status;
     if (status === 200 || status === 201 || status === 202) return { ok: true, status };
+    if (status >= 300 && status < 400) {
+      return { ok: false, status, error: `推送服务返回重定向（${status}）` };
+    }
     const text = await res.text().catch(() => "");
     return {
       ok: false,

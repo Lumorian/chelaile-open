@@ -15,7 +15,7 @@ import type {
   PushSubscriptionRecord,
   VapidKeys
 } from "./webpush.ts";
-import { fromBase64Url, generateVapidKeys } from "./webpush.ts";
+import { fromBase64Url, generateVapidKeys, isAllowedPushEndpoint } from "./webpush.ts";
 
 export type ReminderKind = "board" | "alight";
 export type ReminderStatus = "active" | "fired" | "expired" | "error";
@@ -59,9 +59,15 @@ export interface ReminderInput {
 
 export class ReminderValidationError extends Error {}
 
-const MAX_ACTIVE_PER_CLIENT = 10;
+export const MAX_ACTIVE_PER_CLIENT = 10;
+export const MAX_ACTIVE_TOTAL = 200;
 const MAX_TTL_MINUTES = 240;
 const DEFAULT_TTL_MINUTES = 60;
+
+export interface ReminderStoreOptions {
+  /** 全服务全局 active 提醒上限，防止通过不断生成新 clientId 耗尽资源。 */
+  maxActiveTotal?: number;
+}
 
 function asString(value: unknown, field: string, max = 160): string {
   if (typeof value !== "string") throw new ReminderValidationError(`${field} 必须是字符串`);
@@ -89,6 +95,9 @@ export function validateSubscription(value: unknown): PushSubscriptionRecord {
     throw new ReminderValidationError("subscription.endpoint 格式不正确");
   }
   if (url.protocol !== "https:") throw new ReminderValidationError("subscription.endpoint 必须是 https");
+  if (!isAllowedPushEndpoint(endpoint)) {
+    throw new ReminderValidationError("subscription.endpoint 不在支持的推送服务白名单内");
+  }
   const keys = raw.keys;
   if (!keys || typeof keys !== "object") throw new ReminderValidationError("subscription.keys 必须是对象");
   const k = keys as Record<string, unknown>;
@@ -103,7 +112,7 @@ export function validateSubscription(value: unknown): PushSubscriptionRecord {
   return { endpoint, keys: { p256dh, auth } };
 }
 
-export function validateReminderInput(value: unknown): ReminderInput {
+export function validateReminderInput(value: unknown, options: { clientId?: string } = {}): ReminderInput {
   if (!value || typeof value !== "object") throw new ReminderValidationError("请求体必须是对象");
   const raw = value as Record<string, unknown>;
   const kind = raw.kind === "alight" ? "alight" : raw.kind === "board" ? "board" : null;
@@ -114,7 +123,7 @@ export function validateReminderInput(value: unknown): ReminderInput {
     ? Math.min(MAX_TTL_MINUTES, Math.max(1, Math.round(ttlRaw)))
     : DEFAULT_TTL_MINUTES;
   return {
-    clientId: asString(raw.clientId, "clientId", 100),
+    clientId: options.clientId !== undefined ? asString(options.clientId, "clientId", 100) : asString(raw.clientId, "clientId", 100),
     subscription,
     lineId: asString(raw.lineId, "lineId", 100),
     lineName: asString(raw.lineName, "lineName", 100),
@@ -131,11 +140,14 @@ export function validateReminderInput(value: unknown): ReminderInput {
 
 export class ReminderStore {
   readonly filePath: string;
+  readonly maxActiveTotal: number;
   reminders: ReminderRecord[] = [];
   private writeChain: Promise<void> = Promise.resolve();
 
-  constructor(filePath: string) {
+  constructor(filePath: string, options: ReminderStoreOptions = {}) {
     this.filePath = filePath;
+    const configured = options.maxActiveTotal ?? MAX_ACTIVE_TOTAL;
+    this.maxActiveTotal = Number.isFinite(configured) && configured >= 1 ? Math.floor(configured) : MAX_ACTIVE_TOTAL;
   }
 
   async load(): Promise<void> {
@@ -207,6 +219,10 @@ export class ReminderStore {
     if (activeForClient.length >= MAX_ACTIVE_PER_CLIENT) {
       throw new ReminderValidationError(`每个设备最多同时保留 ${MAX_ACTIVE_PER_CLIENT} 条进行中的提醒`);
     }
+    const activeTotal = this.reminders.reduce((count, r) => count + (r.status === "active" ? 1 : 0), 0);
+    if (activeTotal >= this.maxActiveTotal) {
+      throw new ReminderValidationError("服务当前提醒数量已达上限，请稍后再试");
+    }
     const record: ReminderRecord = {
       id: randomBytes(9).toString("hex"),
       clientId: input.clientId,
@@ -258,18 +274,25 @@ export class ReminderStore {
     return updated;
   }
 
-  /** 清理过期 24 小时以上的非 active 记录。返回是否有改动。 */
+  /** 清理过期 24 小时以上的非 active 记录。返回是否有任何改动（含仅状态变化）。 */
   prune(now: number = Date.now()): boolean {
-    const before = this.reminders.length;
-    this.reminders = this.reminders.filter((r) => {
-      if (r.status === "active") {
-        if (r.expiresAt > now) return true;
+    let changed = false;
+    const next: ReminderRecord[] = [];
+    for (const r of this.reminders) {
+      if (r.status === "active" && r.expiresAt <= now) {
         r.status = "expired";
-        r.lastError = r.lastError ?? "提醒已过期";
+        if (r.lastError === undefined) r.lastError = "提醒已过期";
+        changed = true;
       }
-      return r.expiresAt > now - 24 * 3600 * 1000;
-    });
-    return this.reminders.length !== before;
+      if (r.expiresAt > now - 24 * 3600 * 1000) {
+        next.push(r);
+      } else {
+        changed = true;
+      }
+    }
+    if (next.length !== this.reminders.length) changed = true;
+    this.reminders = next;
+    return changed;
   }
 }
 
@@ -406,6 +429,9 @@ export async function loadOrCreateVapid(
   const subject = env.VAPID_SUBJECT?.trim() || "https://github.com/Lumorian/chelaile-open";
   const envPub = env.VAPID_PUBLIC_KEY?.trim();
   const envPriv = env.VAPID_PRIVATE_KEY?.trim();
+  if (Boolean(envPub) !== Boolean(envPriv)) {
+    throw new Error("VAPID_PUBLIC_KEY 与 VAPID_PRIVATE_KEY 必须同时配置，不能只配置其中一个");
+  }
   if (envPub && envPriv) {
     validateVapidPair({ publicKey: envPub, privateKey: envPriv, subject });
     return { publicKey: envPub, privateKey: envPriv, subject };

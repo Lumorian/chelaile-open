@@ -88,7 +88,6 @@ const LS = {
   lastPage: "chelaile.lastPage",
   lastSearch: "chelaile.lastSearch",
   localReminders: "chelaile.localReminders",
-  clientId: "chelaile.clientId",
   keepAwake: "chelaile.keepAwake"
 };
 
@@ -106,21 +105,6 @@ function writeJson(key: string, value: unknown): void {
     localStorage.setItem(key, JSON.stringify(value));
   } catch {
     // 隐私模式或存储已满时忽略
-  }
-}
-
-function getOrCreateClientId(): string {
-  try {
-    const existing = localStorage.getItem(LS.clientId);
-    if (existing) return existing;
-    const id =
-      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-        ? crypto.randomUUID()
-        : "c-" + Math.random().toString(36).slice(2, 12) + Date.now().toString(36);
-    localStorage.setItem(LS.clientId, id);
-    return id;
-  } catch {
-    return "c-" + Math.random().toString(36).slice(2, 12) + Date.now().toString(36);
   }
 }
 
@@ -296,7 +280,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [reminderAlert, setReminderAlert] = useState<ReminderAlert | null>(null);
   const localCheckingRef = useRef(false);
   const [keepAwake, setKeepAwakeState] = useState<boolean>(() => readJson<boolean>(LS.keepAwake, false));
-  const clientIdRef = useRef<string>(getOrCreateClientId());
   const demoModeRef = useRef(demoMode);
   demoModeRef.current = demoMode;
 
@@ -405,7 +388,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const refreshReminders = useCallback(async () => {
     if (demoModeRef.current) return;
     try {
-      const data = await api.listReminders(clientIdRef.current);
+      const data = await api.listReminders();
       setServerReminders(data.reminders.map(mapServerReminder));
     } catch {
       // 离线或服务端不可用时保留上次状态
@@ -492,7 +475,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         try {
           const subscription = await ensurePushSubscription();
           const result = await api.createReminder({
-            clientId: clientIdRef.current,
             subscription,
             lineId: input.lineId,
             lineName: input.lineName,
@@ -554,7 +536,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         return true;
       }
       try {
-        await api.deleteReminder(id, clientIdRef.current);
+        await api.deleteReminder(id);
         setServerReminders((prev) => prev.filter((r) => r.id !== id));
         return true;
       } catch (err) {
@@ -576,7 +558,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         const subscription = await ensurePushSubscription();
         if (cancelled) return;
         const res = await api.refreshSubscription({
-          clientId: clientIdRef.current,
           subscription,
           oldEndpoint
         });
@@ -587,8 +568,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     };
     void sync();
     const onMessage = (event: MessageEvent) => {
-      const data = event.data as { type?: string } | null;
-      if (data?.type === "pushsubscriptionchange") void sync();
+      const data = event.data as { type?: string; synced?: boolean } | null;
+      if (data?.type !== "pushsubscriptionchange") return;
+      if (data.synced) void refreshReminders();
+      else void sync();
     };
     if ("serviceWorker" in navigator) navigator.serviceWorker.addEventListener("message", onMessage);
     return () => {
