@@ -18,6 +18,7 @@ import android.widget.ListView;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import org.chelaileopen.app.App;
 import org.chelaileopen.app.MainActivity;
 import org.chelaileopen.app.UpdateProvider;
 import org.chelaileopen.app.core.Api;
@@ -36,6 +37,7 @@ public class SettingsScreen extends Screen {
     private TextView refreshValue;
     private TextView historyValue;
     private TextView appearanceValue;
+    private TextView nearbyValue;
 
     public SettingsScreen(MainActivity host) {
         super(host);
@@ -103,6 +105,19 @@ public class SettingsScreen extends Screen {
         root.addView(appearanceCard);
         root.addView(Ui.space(host, 10));
 
+        LinearLayout nearbyCard = Ui.card(host);
+        nearbyCard.addView(Ui.text(host, "附近线路显示", 15, Ui.TEXT, true));
+        nearbyValue = Ui.text(host, nearbyModeLabel(), 13, Ui.MUTED, false);
+        LinearLayout.LayoutParams nlp = Ui.matchWrap();
+        nlp.topMargin = Ui.dp(host, 4);
+        nearbyCard.addView(nearbyValue, nlp);
+        TextView nearbyChange = Ui.button(host, "修改", Ui.SURFACE2, Ui.ACCENT, v -> showNearbyModeDialog());
+        LinearLayout.LayoutParams nclp = Ui.matchWrap();
+        nclp.topMargin = Ui.dp(host, 10);
+        nearbyCard.addView(nearbyChange, nclp);
+        root.addView(nearbyCard);
+        root.addView(Ui.space(host, 10));
+
         LinearLayout historyCard = Ui.card(host);
         historyCard.addView(Ui.text(host, "本机历史到站", 15, Ui.TEXT, true));
         historyValue = Ui.text(host, "用于在没有实时数据时给出历史到站参考；数据只存在这台手机上，不会上传。", 12, Ui.MUTED, false);
@@ -153,6 +168,7 @@ public class SettingsScreen extends Screen {
         cityValue.setText(app.cityName());
         refreshValue.setText(app.refreshSeconds() + " 秒");
         if (appearanceValue != null) appearanceValue.setText(appearanceText());
+        if (nearbyValue != null) nearbyValue.setText(nearbyModeLabel());
         app.run(() -> app.history.totalSamples("", 0), n -> {
         }, e -> {
         });
@@ -368,6 +384,34 @@ public class SettingsScreen extends Screen {
         if (s >= 1.25f) return "特大 130%";
         if (s >= 1.1f) return "大 115%";
         return "标准 100%";
+    }
+
+    private String nearbyModeLabel() {
+        switch (app.nearbyMode()) {
+            case App.NEARBY_SINGLE:
+                return "只显示一个方向（按最近站台自动选择）";
+            case App.NEARBY_MERGED:
+                return "合并同一线路的上下行";
+            default:
+                return "默认（上下行分别显示）";
+        }
+    }
+
+    private void showNearbyModeDialog() {
+        String[] labels = {
+                "默认（上下行分别显示）",
+                "只显示一个方向（按最近站台自动选择）",
+                "合并同一线路的上下行"
+        };
+        new AlertDialog.Builder(host)
+                .setTitle("附近线路显示")
+                .setSingleChoiceItems(labels, app.nearbyMode(), (dialog, which) -> {
+                    app.setNearbyMode(which);
+                    if (nearbyValue != null) nearbyValue.setText(nearbyModeLabel());
+                    dialog.dismiss();
+                })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     private void showThemeDialog() {
