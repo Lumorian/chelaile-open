@@ -12,11 +12,11 @@ import org.chelaileopen.app.MainActivity;
 import org.chelaileopen.app.core.Format;
 import org.chelaileopen.app.core.Geo;
 import org.chelaileopen.app.core.Models;
+import org.chelaileopen.app.core.NearbyDirection;
 
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -36,7 +36,6 @@ public class NearbyScreen extends Screen {
     private final Map<String, Models.NearStation> nearestBySid = new HashMap<>();
     private String nearestGeoKey = "";
     private final Set<String> pendingPlatforms = new HashSet<>();
-    private final Set<String> failedPlatforms = new HashSet<>();
     private final Map<String, String> renderedSingleChoice = new HashMap<>();
 
     public NearbyScreen(MainActivity host) {
@@ -193,8 +192,12 @@ public class NearbyScreen extends Screen {
         final double lng = app.lng();
         final String cityId = app.cityId();
         final String geoKey = cityId + "|" + lat + "|" + lng;
+        if (!geoKey.equals(nearestGeoKey)) {
+            nearestBySid.clear();
+            nearestGeoKey = "";
+        }
         final boolean needStations = app.nearbyMode() == App.NEARBY_SINGLE
-                && (nearestBySid.isEmpty() || !geoKey.equals(nearestGeoKey));
+                && !geoKey.equals(nearestGeoKey);
         app.run(() -> {
             Models.NearLines near = app.api.nearLines(lat, lng, cityId);
             Models.NearStations stations = null;
@@ -339,7 +342,7 @@ public class NearbyScreen extends Screen {
 
     private View groupCardMerged(Models.NearGroup g) {
         LinearLayout card = stationCard(g);
-        Map<String, List<Models.NearLine>> grouped = groupLines(g.lines);
+        Map<String, List<Models.NearLine>> grouped = NearbyDirection.groupLines(g.lines);
         for (List<Models.NearLine> dirs : grouped.values()) {
             View row = dirs.size() == 1 ? lineRow(dirs.get(0)) : mergedLineRow(dirs);
             LinearLayout.LayoutParams lp = Ui.matchWrap();
@@ -408,27 +411,24 @@ public class NearbyScreen extends Screen {
 
     private List<Models.NearLine> singleDirectionLines(Models.NearGroup g) {
         List<Models.NearLine> out = new ArrayList<>();
-        Map<String, List<Models.NearLine>> grouped = groupLines(g.lines);
+        Map<String, List<Models.NearLine>> grouped = NearbyDirection.groupLines(g.lines);
         Models.NearStation nearest = nearestBySid.get(g.sId);
         Set<String> platformIds = null;
         if (nearest != null && nearest.physicalStId != null && !nearest.physicalStId.isEmpty()) {
             platformIds = app.cachedPlatformLines(app.cityId(), nearest.physicalStId);
-            String key = app.cityId() + "|" + nearest.physicalStId;
-            if (platformIds == null && !failedPlatforms.contains(key)) {
-                resolvePlatformLines(app.cityId(), nearest);
-            }
+            if (platformIds == null) resolvePlatformLines(app.cityId(), nearest);
         }
         for (Map.Entry<String, List<Models.NearLine>> e : grouped.entrySet()) {
-            Models.NearLine chosen = pickDirection(e.getValue(), platformIds);
+            Models.NearLine chosen = NearbyDirection.pickDirection(e.getValue(), platformIds);
             out.add(chosen);
-            renderedSingleChoice.put(g.sId + "|" + e.getKey(), choiceKey(chosen));
+            renderedSingleChoice.put(g.sId + "|" + e.getKey(), NearbyDirection.choiceKey(chosen));
         }
         return out;
     }
 
     private void resolvePlatformLines(final String cityId, final Models.NearStation st) {
         final String key = cityId + "|" + st.physicalStId;
-        if (pendingPlatforms.contains(key) || failedPlatforms.contains(key)) return;
+        if (pendingPlatforms.contains(key)) return;
         pendingPlatforms.add(key);
         final String stationName = st.sn == null ? "" : st.sn;
         app.run(() -> {
@@ -451,8 +451,8 @@ public class NearbyScreen extends Screen {
                 render(currentNear);
             }
         }, error -> {
+            // 仅解除 pending，不记永久失败；下一次自动刷新会重试站点详情，期间先用启发式方向。
             pendingPlatforms.remove(key);
-            failedPlatforms.add(key);
         });
     }
 
@@ -462,70 +462,14 @@ public class NearbyScreen extends Screen {
         for (Models.NearGroup g : currentNear.groups) {
             Models.NearStation nearest = nearestBySid.get(g.sId);
             if (nearest == null || !st.physicalStId.equals(nearest.physicalStId)) continue;
-            for (Map.Entry<String, List<Models.NearLine>> e : groupLines(g.lines).entrySet()) {
+            for (Map.Entry<String, List<Models.NearLine>> e : NearbyDirection.groupLines(g.lines).entrySet()) {
                 if (e.getValue().size() <= 1) continue;
-                Models.NearLine chosen = pickDirection(e.getValue(), ids);
+                Models.NearLine chosen = NearbyDirection.pickDirection(e.getValue(), ids);
                 String prev = renderedSingleChoice.get(g.sId + "|" + e.getKey());
-                if (prev != null && !prev.equals(choiceKey(chosen))) return true;
+                if (prev != null && !prev.equals(NearbyDirection.choiceKey(chosen))) return true;
             }
         }
         return false;
-    }
-
-    private Models.NearLine pickDirection(List<Models.NearLine> dirs, Set<String> platformIds) {
-        if (dirs.size() <= 1) return dirs.get(0);
-        if (platformIds != null && !platformIds.isEmpty()) {
-            Models.NearLine match = null;
-            int count = 0;
-            for (Models.NearLine n : dirs) {
-                if (n.line != null && platformIds.contains(n.line.lineId)) {
-                    match = n;
-                    count++;
-                }
-            }
-            if (count == 1) return match;
-        }
-        Models.NearLine best = null;
-        int bestDist = Integer.MAX_VALUE;
-        for (Models.NearLine n : dirs) {
-            int d = n.targetStation == null ? -1 : n.targetStation.distanceToSp;
-            if (d > 0 && d < bestDist) {
-                bestDist = d;
-                best = n;
-            }
-        }
-        return best != null ? best : dirs.get(0);
-    }
-
-    private static Map<String, List<Models.NearLine>> groupLines(List<Models.NearLine> lines) {
-        Map<String, List<Models.NearLine>> grouped = new LinkedHashMap<>();
-        for (Models.NearLine n : lines) {
-            String key = routeKey(n);
-            List<Models.NearLine> bucket = grouped.get(key);
-            if (bucket == null) {
-                bucket = new ArrayList<>();
-                grouped.put(key, bucket);
-            }
-            bucket.add(n);
-        }
-        return grouped;
-    }
-
-    /** 同一条线路的上下行共享名称与线路编号，仅 direction 不同。 */
-    private static String routeKey(Models.NearLine n) {
-        String name = n.line == null || n.line.name == null ? "" : n.line.name.trim();
-        String no = n.line == null || n.line.lineNo == null ? "" : n.line.lineNo.trim();
-        if (name.isEmpty()) name = no;
-        if (no.isEmpty()) no = name;
-        String id = n.line == null || n.line.lineId == null ? "" : n.line.lineId;
-        if (name.isEmpty()) name = id;
-        return name + "|" + no;
-    }
-
-    private static String choiceKey(Models.NearLine n) {
-        if (n == null || n.line == null) return "";
-        if (n.line.lineId != null && !n.line.lineId.isEmpty()) return n.line.lineId;
-        return routeKey(n) + "#" + n.line.direction;
     }
 
     private static final class NearLoad {

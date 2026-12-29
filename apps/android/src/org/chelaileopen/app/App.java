@@ -16,11 +16,15 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -48,9 +52,28 @@ public class App extends Application {
     public static final int NEARBY_SINGLE = 1;
     public static final int NEARBY_MERGED = 2;
 
+    private static final int PLATFORM_CACHE_MAX = 256;
+    private static final long PLATFORM_CACHE_TTL_MS = 12L * 60L * 60L * 1000L;
+
     private final Map<String, List<Models.Line>> lineCache = new HashMap<>();
-    private final Map<String, java.util.Set<String>> platformLineCache = new HashMap<>();
+    private final Map<String, PlatformLinesEntry> platformLineCache =
+            new LinkedHashMap<String, PlatformLinesEntry>(16, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, PlatformLinesEntry> eldest) {
+                    return size() > PLATFORM_CACHE_MAX;
+                }
+            };
     private List<Models.City> cityCache;
+
+    private static final class PlatformLinesEntry {
+        final Set<String> lineIds;
+        final long fetchedAt;
+
+        PlatformLinesEntry(Set<String> lineIds, long fetchedAt) {
+            this.lineIds = lineIds;
+            this.fetchedAt = fetchedAt;
+        }
+    }
 
     public static App get(Context ctx) {
         return (App) ctx.getApplicationContext();
@@ -165,12 +188,23 @@ public class App extends Application {
     }
 
     /** 最近一次拉到的站台线路集合缓存；站台方向不常变，避免每次刷新都请求站点详情。 */
-    public java.util.Set<String> cachedPlatformLines(String cityId, String physicalStId) {
-        return platformLineCache.get(cityId + "|" + physicalStId);
+    public Set<String> cachedPlatformLines(String cityId, String physicalStId) {
+        String key = cityId + "|" + physicalStId;
+        PlatformLinesEntry entry = platformLineCache.get(key);
+        if (entry == null) return null;
+        if (System.currentTimeMillis() - entry.fetchedAt > PLATFORM_CACHE_TTL_MS) {
+            platformLineCache.remove(key);
+            return null;
+        }
+        return entry.lineIds;
     }
 
-    public void cachePlatformLines(String cityId, String physicalStId, java.util.Set<String> lineIds) {
-        platformLineCache.put(cityId + "|" + physicalStId, lineIds);
+    public void cachePlatformLines(String cityId, String physicalStId, Set<String> lineIds) {
+        Set<String> copy = lineIds == null || lineIds.isEmpty()
+                ? Collections.<String>emptySet()
+                : Collections.unmodifiableSet(new HashSet<>(lineIds));
+        platformLineCache.put(cityId + "|" + physicalStId,
+                new PlatformLinesEntry(copy, System.currentTimeMillis()));
     }
 
     /** 统一的后台任务入口：结果回主线程。 */
