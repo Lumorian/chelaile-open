@@ -16,6 +16,7 @@ import type {
   VapidKeys
 } from "./webpush.ts";
 import { fromBase64Url, generateVapidKeys, isAllowedPushEndpoint, validateVapidKeys } from "./webpush.ts";
+import { publishFileExclusive } from "./atomic.ts";
 
 export type ReminderKind = "board" | "alight";
 export type ReminderStatus = "active" | "fired" | "expired" | "error";
@@ -204,7 +205,7 @@ export class ReminderStore {
     const target = this.filePath;
     const next = this.writeChain.then(async () => {
       await mkdir(dirname(target), { recursive: true });
-      const tmp = target + ".tmp";
+      const tmp = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
       await writeFile(tmp, snapshot, { encoding: "utf8", mode: 0o600 });
       await rename(tmp, target);
     });
@@ -434,7 +435,12 @@ export class ReminderEngine {
     const current = this.deps.store.reminders.find((r) => r.id === record.id);
     if (!current || current.status !== "active" || current.expiresAt <= nowFn()) return false;
     let dirty = false;
-    const lastPersisted = this.persistedCheckAt.get(current.id) ?? current.lastCheckedAt ?? 0;
+    // 记录更新（add）会清空 lastCheckedAt 并重置 lastAttemptAt；此时必须忽略旧的
+    // persistedCheckAt，让更新后的首次检查立即落盘，而不是等满一个节流周期。
+    const lastPersisted =
+      current.lastCheckedAt === undefined
+        ? 0
+        : this.persistedCheckAt.get(current.id) ?? current.lastCheckedAt;
     current.lastCheckedAt = now;
     // 首次检查立即落盘，之后最多每 60 秒持久化一次检查时间；界面读取的是内存值。
     if (now - lastPersisted >= CHECK_STATE_SAVE_INTERVAL_MS) dirty = true;
@@ -551,20 +557,20 @@ export async function loadOrCreateVapid(
   const keys = { ...generated, subject };
   validateVapidPair(keys);
   await mkdir(dirname(filePath), { recursive: true });
-  try {
-    await writeFile(filePath, JSON.stringify({ ...keys, subject }, null, 2), { encoding: "utf8", mode: 0o600, flag: "wx" });
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-    const parsed = JSON.parse(await readFile(filePath, "utf8")) as Record<string, unknown>;
-    await chmod(filePath, 0o600).catch(() => undefined);
-    const pub = typeof parsed.publicKey === "string" ? parsed.publicKey : "";
-    const priv = typeof parsed.privateKey === "string" ? parsed.privateKey : "";
-    if (!pub || !priv) throw new Error("VAPID 密钥文件已存在但内容无效");
-    const existing = { publicKey: pub, privateKey: priv, subject };
-    validateVapidPair(existing);
-    return existing;
-  }
-  return keys;
+  const published = await publishFileExclusive(
+    filePath,
+    JSON.stringify({ ...keys, subject }, null, 2),
+    0o600
+  );
+  if (published) return keys;
+  const parsed = JSON.parse(await readFile(filePath, "utf8")) as Record<string, unknown>;
+  await chmod(filePath, 0o600).catch(() => undefined);
+  const pub = typeof parsed.publicKey === "string" ? parsed.publicKey : "";
+  const priv = typeof parsed.privateKey === "string" ? parsed.privateKey : "";
+  if (!pub || !priv) throw new Error("VAPID 密钥文件已存在但内容无效");
+  const existing = { publicKey: pub, privateKey: priv, subject };
+  validateVapidPair(existing);
+  return existing;
 }
 
 export function validateVapidPair(keys: VapidKeys): void {

@@ -46,8 +46,16 @@ export class RateLimiter {
     const cutoff = now - rule.windowMs;
     const mapKey = `${bucket}:${key}`;
     const previous = this.hits.get(mapKey);
-    // 命中即移到 Map 尾部，保证淘汰顺序是最近最少使用。
+    // 命中即移到 Map 尾部，保证清理顺序是最近最少使用。
     if (previous) this.hits.delete(mapKey);
+    if (!previous && this.hits.size >= this.maxKeys) {
+      this.cleanup(now);
+      // 临界状态：清理过期记录后仍然满载时拒绝新 key，不能淘汰仍在活跃窗口内的
+      // 计数器（否则大量伪造 IP 可以挤掉受害者，绕过限流）。
+      if (this.hits.size >= this.maxKeys) {
+        return { allowed: false, retryAfterSeconds: 60, remaining: 0 };
+      }
+    }
     const timestamps = (previous ?? []).filter((t) => t > cutoff);
     if (timestamps.length >= rule.limit) {
       this.hits.set(mapKey, timestamps);
@@ -60,14 +68,6 @@ export class RateLimiter {
     }
     timestamps.push(now);
     this.hits.set(mapKey, timestamps);
-    if (this.hits.size > this.maxKeys) {
-      this.cleanup(now);
-      while (this.hits.size > this.maxKeys) {
-        const oldestKey = this.hits.keys().next().value as string | undefined;
-        if (oldestKey === undefined) break;
-        this.hits.delete(oldestKey);
-      }
-    }
     return { allowed: true, retryAfterSeconds: 0, remaining: rule.limit - timestamps.length };
   }
 

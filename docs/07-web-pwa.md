@@ -9,13 +9,13 @@ Web 端是面向 **iPhone / iOS Safari** 的正式使用形态：不依赖 Mac �
 - 客户端凭证：服务端为浏览器签发随机 `clientId` 与 HMAC 签名的 Bearer token（保存在 `localStorage` 的 `chelaile.clientAuth`），写接口不再通过 URL 传递 `clientId`，日志只记录 pathname。
 - 上下车提醒：
   - **系统 Web Push**：服务端每 15 秒拉取线路实时数据，满足条件后通过 VAPID + RFC 8291 加密推送；即使浏览器在后台或 PWA 被挂起，只要系统允许通知即可收到。
-  - **订阅轮换**：Service Worker 在没有页面打开时收到 `pushsubscriptionchange`，会从 IndexedDB 读取客户端凭证与 VAPID 公钥，自行重新订阅并调用服务端更新提醒上的旧端点；同步失败的新订阅会暂存到 IndexedDB，在 SW 激活、下次推送或页面打开时重试。页面启动时也会同步一次当前订阅并刷新提醒列表。
+  - **订阅轮换**：Service Worker 在没有页面打开时收到 `pushsubscriptionchange`，会从 IndexedDB 读取客户端凭证与 VAPID 公钥，自行重新订阅并调用服务端更新提醒上的旧端点。同步遇到 401 时会在 SW 内调用 `/api/client/refresh` 换取同 `clientId` 的新 token 后重试一次；token 无法刷新时不会反复退避重试，而是把新订阅暂存到 IndexedDB，在下次推送、页面消息或页面打开时重试。页面启动时也会同步一次当前订阅并刷新提醒列表，仅在同步的 endpoint 与暂存记录一致时清除待同步项。
   - **跨城市实时数据**：非韶关城市 H5 线路详情只返回静态站点时，协议层会回退到 App 明文 `line!timeTable.action` 合并实时车辆，服务端提醒与浏览器本地提醒都使用该回退。
   - **前台兜底**：浏览器前台时每 15 秒在本地检查一次，回到前台立即检查。
   - 仅在浏览器不支持 Web Push 或通知权限未授予（`PushFallbackError`）时退回本地前台提醒；服务端校验失败、限流或上游请求失败会直接提示错误，不会静默降级。
 - PWA：
   - `manifest.webmanifest`、应用图标、独立窗口展示、主屏幕快捷方式（附近 / 搜索）。
-  - Service Worker 缓存应用外壳，断网时仍可打开界面；导航请求优先走网络以获取更新；缓存版本由构建时内容哈希自动生成（`chelaile-shell-<hash>`），新 SW 完整缓存后自动 `skipWaiting` 接管（不依赖页面发送消息）并清理旧缓存。
+  - Service Worker 缓存应用外壳，断网时仍可打开界面；导航请求优先走网络以获取更新；缓存版本由构建时内容哈希自动生成（`chelaile-shell-<hash>`），新 SW 完整缓存后自动 `skipWaiting` 接管（不依赖页面发送消息）；激活阶段不等待网络重试，仅在确认新应用壳存在时清理旧缓存，缺少 `index.html` 时也不会导致激活失败。缺失的带扩展名静态资源直接返回 404，只有无扩展名的前端路由才回退到 `index.html`。
   - 设置页支持“安装到主屏幕”提示（支持 `beforeinstallprompt` 的浏览器）。
   - 保持屏幕常亮：使用 Screen Wake Lock，仅前台生效、浏览器支持有限。
 
@@ -52,7 +52,7 @@ npm run dev          # Vite，默认另一个端口
 | `CHELAILE_MAX_TOTAL_REMINDERS` | `2000` | 服务端提醒记录总数上限；超限时优先淘汰最旧的已结束/失效记录 |
 | `CHELAILE_TOKEN_TTL_DAYS` | `30` | 客户端 HMAC token 有效期（天） |
 | `CHELAILE_ALLOWED_ORIGINS` | 空 | 额外允许的跨域 Origin，多个用逗号分隔；默认只允许同源与本机 Vite 开发端口 |
-| `CHELAILE_TRUST_PROXY` | `0` | 仅在可信反代之后设为 `1`：取 `X-Forwarded-For` 最右侧地址作为客户端 IP，并用 `X-Forwarded-Proto` 最右侧值判断请求协议；适用于单层反代在右侧追加真实来源的配置，多层反代/CDN 需按可信跳数调整，不可信来源不要开启 |
+| `CHELAILE_TRUST_PROXY` | `0` | 仅在可信反代之后启用：`1` 或布尔开启等价于 1 跳，数字 `1..16` 表示从 `X-Forwarded-For` 右侧数第 N 项为真实客户端 IP（`X-Forwarded-Proto` 仍取最右可信值）；单层 Nginx 用 `1`，多层代理/CDN 按可信层数设置；不可信来源不要开启 |
 | `CHELAILE_BASE_URL` / `CHELAILE_API_BASE_URL` | 官方上游 | 一般不需要改 |
 
 数据文件：
@@ -123,10 +123,10 @@ npm run build
 
 ### 4. 安全提醒
 
-- 提醒、推送测试与订阅轮换接口需要 `Authorization: Bearer <token>`；首次打开页面自动调用 `POST /api/client/register` 获取服务端签发的 `clientId` 与签名 token，token 仅存于浏览器本地，服务端通过 HMAC 校验归属。
+- 提醒、推送测试与订阅轮换接口需要 `Authorization: Bearer <token>`；首次打开页面自动调用 `POST /api/client/register` 获取服务端签发的 `clientId` 与签名 token，token 仅存于浏览器本地，服务端通过 HMAC 校验归属。token 过期时客户端优先带原 token 调用 `POST /api/client/refresh` 换取同 `clientId` 的新 token（允许 180 天内过期的旧 token 刷新），只有刷新失败才清除凭证并重新注册，避免丢失原 `clientId` 下的提醒归属。
 - 推送订阅端点在服务端校验：仅允许常见推送服务白名单（FCM、Mozilla、Apple、Windows WNS）的 HTTPS 443 端点，拒绝内嵌凭证与任意主机；发起推送时禁用自动重定向，避免 SSRF/请求滥用。`/api/push/test` 不再回显上游或订阅状态细节。
-- 写接口按 IP 限流（创建/删除提醒 30 次/分钟、订阅刷新 20 次/分钟、测试推送 10 次/分钟、客户端注册 30 次/小时；普通读接口 240 次/分钟），每个 bucket 独立计数并返回标准 `429` 与 `Retry-After`。全局活跃提醒数量受 `CHELAILE_MAX_ACTIVE_TOTAL` 限制；每个客户端最多 10 条活跃提醒、最多保留 100 条非 active 记录，全局最多 `CHELAILE_MAX_TOTAL_REMINDERS` 条。
-- 请求日志只记录 method、pathname、状态码与耗时，不包含查询串、token 或请求头；路径解码失败返回 400，不会打崩服务。`CHELAILE_TRUST_PROXY=1` 仅在明确处于可信反向代理之后时启用，且在 `X-Forwarded-For` 中只取最右侧地址、按 `X-Forwarded-Proto` 最右侧协议值校验同源，避免客户端伪造 XFF 绕过限流或伪造协议；多层代理/CDN 场景应按可信跳数调整代理头。客户端 token 带 `iat/exp` 过期校验；旧版无 `exp` 的 token 会被拒绝，升级后客户端收到 401 会自动重新注册并开启新会话。
+- 写接口按 IP 限流（创建/删除提醒 30 次/分钟、token 刷新与订阅刷新共用 20 次/分钟、测试推送 10 次/分钟、客户端注册 30 次/小时；普通读接口 240 次/分钟），每个 bucket 独立计数并返回标准 `429` 与 `Retry-After`。token 刷新接口也需要 `Authorization: Bearer <token>` 并单独计数。限流器内存 key 数有上限（默认 10000），达到上限且无法清理过期 key 时对新 key fail-closed 返回 429，不淘汰仍在活跃窗口内的桶，避免大量伪造 IP 挤掉正常用户的限流记录。全局活跃提醒数量受 `CHELAILE_MAX_ACTIVE_TOTAL` 限制；每个客户端最多 10 条活跃提醒、最多保留 100 条非 active 记录，全局最多 `CHELAILE_MAX_TOTAL_REMINDERS` 条。
+- 请求日志只记录 method、pathname、状态码与耗时，不包含查询串、token 或请求头；路径解码失败返回 400，不会打崩服务。`CHELAILE_TRUST_PROXY` 仅在明确处于可信反向代理之后时启用：配置为数字 N 时从 `X-Forwarded-For` 右侧数第 N 项取真实客户端 IP（右侧 N 项由可信代理追加，左侧项可被伪造），并按 `X-Forwarded-Proto` 最右侧协议值校验同源；单层代理设为 `1`，多层代理/CDN 按可信层数调整，避免误伤用户或让客户端伪造 XFF 绕过限流。客户端 token 带 `iat/exp` 过期校验；旧版无 `exp` 的 token 会被拒绝。收到 401 时客户端先通过 `/api/client/refresh` 刷新 token（保留 `clientId`），刷新失败才清理本地凭证并重新注册。
 - 提醒数据只保存线路信息与订阅端点，不保存账号信息。部署到公网仍建议在 Nginx 层增加额外限流或访问控制。
 
 ## 接口概览
@@ -134,6 +134,7 @@ npm run build
 - 原有接口：`/api/health`、`/api/cities`、`/api/locate`、`/api/lines`、`/api/nearby/lines`、`/api/nearby/stations`、`/api/line` 等。
 - 客户端凭证：
   - `POST /api/client/register`：签发 `{ clientId, token }`；
+  - `POST /api/client/refresh`：从合法（含 180 天内过期）的 `Authorization: Bearer` 旧 token 换取同 `clientId` 的新 token；
 - 提醒接口（均需 `Authorization: Bearer <token>`，归属以 token 为准）：
   - `GET /api/reminders`：列出当前客户端提醒；
   - `POST /api/reminders`：创建/更新提醒（同一城市/线路/方向/站点/类型/提前站数会去重；同规则已有提醒时会刷新归属与订阅）；
@@ -152,7 +153,7 @@ node --test tests/reminders.test.ts
 npm test
 ```
 
-测试覆盖：提醒判定与输入校验、存储持久化/去重（含跨城市同线路 ID）/全局上限/状态变更落盘、重试与过期、VAPID 密钥与半配置校验、Web Push 加密发送与端点白名单/重定向防护、非韶关线路详情 App `timeTable` 回退与 `state=-5` 保留、HTTP 鉴权/token 过期/限流（独立 bucket、XFF、429）/日志脱敏/订阅轮换（仅 active 未过期）/推送测试不回显/畸形 URI 返回 400、线路详情缓存 key 区分城市与方向及覆盖保护、Service Worker 无页面时自行恢复订阅。
+测试覆盖：提醒判定与输入校验、存储持久化/去重（含跨城市同线路 ID）/全局上限/状态变更落盘、重试与过期、VAPID 密钥与半配置校验、并发首次生成 auth/VAPID 密钥的原子发布与一致性、Web Push 加密发送与端点白名单/重定向防护、非韶关线路详情 App `timeTable` 回退与 `state=-5` 保留、HTTP 鉴权/token 过期与宽限刷新/限流（独立 bucket、fail-closed 容量、多层 XFF、429）/CORS 白名单与预检 `Vary: Origin`/日志脱敏/订阅轮换（仅 active 未过期）/推送测试不回显/畸形 URI 返回 400/静态资源 404 与 SPA 回退区分、线路详情缓存 key 区分城市与方向且不包含经纬度、Service Worker 无页面时自行恢复订阅/401 刷新 token 重试/失败保留 pending 不重复退避/`PUSH_REFRESH_SYNCED` 按 endpoint 精确清理/activate 不阻塞且正确处理缓存与缺失 `index.html`。
 
 ## 已知限制
 

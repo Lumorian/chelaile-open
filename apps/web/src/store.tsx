@@ -208,8 +208,18 @@ function isPage(value: unknown): value is Page {
 
 function samePage(a: Page, b: Page): boolean {
   if (a.kind !== b.kind) return false;
-  if (a.kind === "line" && b.kind === "line") return a.lineId === b.lineId && a.cityId === b.cityId;
-  if (a.kind === "station" && b.kind === "station") return a.physicalStId === b.physicalStId && a.cityId === b.cityId;
+  if (a.kind === "line" && b.kind === "line") {
+    return (
+      a.lineId === b.lineId &&
+      a.cityId === b.cityId &&
+      a.lineName === b.lineName &&
+      a.startSn === b.startSn &&
+      a.endSn === b.endSn
+    );
+  }
+  if (a.kind === "station" && b.kind === "station") {
+    return a.physicalStId === b.physicalStId && a.cityId === b.cityId && a.name === b.name;
+  }
   return true;
 }
 
@@ -640,7 +650,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         // 页面侧补偿同步成功后通知 SW 清理待同步订阅。
         if ("serviceWorker" in navigator) {
           const reg = await navigator.serviceWorker.ready.catch(() => undefined);
-          reg?.active?.postMessage({ type: "PUSH_REFRESH_SYNCED" });
+          reg?.active?.postMessage({ type: "PUSH_REFRESH_SYNCED", endpoint: subscription.endpoint });
         }
         if (!cancelled && res.updated > 0) await refreshReminders();
       } catch {

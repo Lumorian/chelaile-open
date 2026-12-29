@@ -15,7 +15,7 @@ import {
   type ReminderRecord
 } from "./reminders.ts";
 import { sendPush, type VapidKeys } from "./webpush.ts";
-import { createClientCredentials, verifyClientToken } from "./auth.ts";
+import { createClientCredentials, signClientToken, verifyClientToken } from "./auth.ts";
 import { DEFAULT_RATE_LIMITS, RateLimiter, type RateLimitBucket, type RateLimitRules } from "./ratelimit.ts";
 
 const MIME: Record<string, string> = {
@@ -62,7 +62,8 @@ export interface AppOptions {
   logger?: (message: string) => void;
   logEnabled?: boolean;
   rateLimits?: Partial<RateLimitRules>;
-  trustProxy?: boolean;
+  /** true 等价于 1 跳可信代理；数字 N 表示右侧 N 层代理追加的头可信。 */
+  trustProxy?: boolean | number;
   allowedOrigins?: string[];
   tokenTtlSeconds?: number;
   now?: () => number;
@@ -220,6 +221,28 @@ async function handleApi(
     };
   }
 
+  if (path === "/api/client/refresh") {
+    if (method !== "POST") return methodNotAllowed();
+    const token = bearerToken(req);
+    const clientId = token
+      ? verifyClientToken(token, deps.authSecret, deps.now(), { allowExpired: true })
+      : null;
+    if (!clientId) return unauthorized();
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        data: {
+          clientId,
+          token: signClientToken(clientId, deps.authSecret, {
+            nowMs: deps.now(),
+            ttlSeconds: deps.tokenTtlSeconds
+          })
+        }
+      }
+    };
+  }
+
   if (path === "/api/push/test") {
     if (method !== "POST") return methodNotAllowed();
     const token = bearerToken(req);
@@ -373,6 +396,7 @@ function isKnownApiPath(path: string): boolean {
     path === "/api/health" ||
     path === "/api/push/vapid-public-key" ||
     path === "/api/client/register" ||
+    path === "/api/client/refresh" ||
     path === "/api/push/test" ||
     path === "/api/push/refresh-subscription" ||
     path === "/api/reminders" ||
@@ -393,6 +417,7 @@ function isKnownApiPath(path: string): boolean {
 
 function rateLimitBucket(method: string, path: string): RateLimitBucket {
   if (path === "/api/client/register") return "register";
+  if (path === "/api/client/refresh") return "refresh";
   if (path === "/api/push/test") return "pushTest";
   if (path === "/api/push/refresh-subscription") return "refresh";
   return method === "GET" || method === "HEAD" ? "read" : "write";
@@ -411,7 +436,7 @@ function normalizeIp(raw: string): string | null {
   return isIP(ip) ? ip : null;
 }
 
-function requestProtocol(req: IncomingMessage, trustProxy: boolean): string {
+function requestProtocol(req: IncomingMessage, trustProxy: boolean | number): string {
   if (trustProxy) {
     const forwarded = req.headers["x-forwarded-proto"];
     const raw = Array.isArray(forwarded) ? forwarded[forwarded.length - 1] : forwarded;
@@ -425,15 +450,25 @@ function requestProtocol(req: IncomingMessage, trustProxy: boolean): string {
   return encrypted ? "https:" : "http:";
 }
 
-function clientIp(req: IncomingMessage, trustProxy: boolean): string {
-  if (trustProxy) {
+function clientIp(req: IncomingMessage, trustProxy: boolean | number): string {
+  const hops =
+    trustProxy === true
+      ? 1
+      : typeof trustProxy === "number" && Number.isFinite(trustProxy) && trustProxy > 0
+        ? Math.floor(trustProxy)
+        : 0;
+  if (hops > 0) {
     const forwarded = req.headers["x-forwarded-for"];
-    // X-Forwarded-For 的最右侧一项由最近的可信代理追加；左侧内容可被客户端伪造。
+    // 右侧 hops 项由可信代理追加；从右往左数第 hops 项是真实客户端，
+    // 左侧其余项可被客户端伪造。
     const raw = Array.isArray(forwarded) ? forwarded[forwarded.length - 1] : forwarded;
     if (raw) {
       const parts = raw.split(",");
-      const rightmost = normalizeIp(parts[parts.length - 1] ?? "");
-      if (rightmost) return rightmost;
+      const index = parts.length - hops;
+      if (index >= 0) {
+        const client = normalizeIp(parts[index] ?? "");
+        if (client) return client;
+      }
     }
   }
   return req.socket.remoteAddress ?? "unknown";

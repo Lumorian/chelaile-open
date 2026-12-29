@@ -100,6 +100,8 @@ export function getClientAuth(): ClientAuth | null {
 
 interface RequestOptions {
   auth?: boolean;
+  /** 在不启用 auth 自动注册的情况下附带指定 Bearer token（用于 401 刷新）。 */
+  bearerToken?: string;
   retried?: boolean;
   timeoutMs?: number;
 }
@@ -124,6 +126,34 @@ export async function ensureClientAuth(): Promise<ClientAuth> {
     });
   }
   return registerPromise;
+}
+
+/** 401 时刷新客户端 token（服务端允许过期 token 换取新 token），失败返回 null。 */
+async function refreshClientAuth(failedToken: string): Promise<ClientAuth | null> {
+  // 如果并发请求已经把本地凭证换成新 token，不用再刷新。
+  const latest = loadClientAuth();
+  if (latest && latest.token !== failedToken) return latest;
+  try {
+    const data = await request<ClientAuth>("POST", "/api/client/refresh", {}, undefined, {
+      auth: false,
+      bearerToken: failedToken,
+      timeoutMs: 10_000
+    });
+    if (
+      !data ||
+      typeof data.clientId !== "string" ||
+      typeof data.token !== "string" ||
+      !data.clientId ||
+      !data.token
+    ) {
+      return null;
+    }
+    const auth = { clientId: data.clientId, token: data.token };
+    saveClientAuth(auth);
+    return auth;
+  } catch {
+    return null;
+  }
 }
 
 let demoEnabled = false;
@@ -155,6 +185,7 @@ export async function request<T>(
   const headers: Record<string, string> = { Accept: "application/json" };
   if (payload !== undefined) headers["Content-Type"] = "application/json";
   if (auth) headers.Authorization = `Bearer ${auth.token}`;
+  else if (options.bearerToken) headers.Authorization = `Bearer ${options.bearerToken}`;
 
   const controller = new AbortController();
   const timeout = window.setTimeout(() => controller.abort(), options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
@@ -176,11 +207,19 @@ export async function request<T>(
     window.clearTimeout(timeout);
   }
 
-  // 服务端签名密钥轮换或本地凭证过期：只清理本次失败所用的 token，然后重新注册一次。
-  // 并发 401 时其他请求若已刷新出新 token，expectedToken 不匹配就不会误删。
+  // 客户端令牌过期/轮换：优先用原 token 调刷新接口，保留同一 clientId（服务端提醒归属不变）。
+  // 只有刷新失败才清理本地凭证并重新注册。并发 401 时若其他请求已换到新 token，直接重试即可。
   if (options.auth && res.status === 401 && !options.retried) {
-    clearClientAuth(auth?.token);
-    return request<T>(method, path, params, payload, { auth: true, retried: true, timeoutMs: options.timeoutMs });
+    const latest = loadClientAuth();
+    if (!auth || !latest || latest.token === auth.token) {
+      const refreshed = auth ? await refreshClientAuth(auth.token) : null;
+      if (!refreshed) clearClientAuth(auth?.token);
+    }
+    return request<T>(method, path, params, payload, {
+      auth: true,
+      retried: true,
+      timeoutMs: options.timeoutMs
+    });
   }
 
   let body: Envelope<T>;

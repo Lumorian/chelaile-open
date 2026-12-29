@@ -6,8 +6,9 @@
  * - 不落地每用户数据库，仅签名校验
  */
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile } from "node:fs/promises";
 import { dirname } from "node:path";
+import { publishFileExclusive } from "./atomic.ts";
 
 export interface ClientCredentials {
   clientId: string;
@@ -46,7 +47,19 @@ export function signClientToken(
   return `${payload}.${signature}`;
 }
 
-export function verifyClientToken(token: string, secret: string, nowMs: number = Date.now()): string | null {
+export interface VerifyTokenOptions {
+  /** 仅用于刷新 token：允许短时间窗口内已过期的合法 token。 */
+  allowExpired?: boolean;
+  /** allowExpired 时允许的最大过期时间，默认 180 天。 */
+  maxExpiredSeconds?: number;
+}
+
+export function verifyClientToken(
+  token: string,
+  secret: string,
+  nowMs: number = Date.now(),
+  options: VerifyTokenOptions = {}
+): string | null {
   if (!token || token.length > 512) return null;
   const dot = token.lastIndexOf(".");
   if (dot <= 0 || dot === token.length - 1) return null;
@@ -68,8 +81,13 @@ export function verifyClientToken(token: string, secret: string, nowMs: number =
     };
     if (typeof parsed.sub !== "string" || !parsed.sub || parsed.sub.length > 100) return null;
     if (typeof parsed.exp !== "number" || !Number.isFinite(parsed.exp)) return null;
-    if (parsed.exp <= Math.floor(nowMs / 1000)) return null;
-    if (parsed.iat !== undefined && (typeof parsed.iat !== "number" || parsed.iat > Math.floor(nowMs / 1000) + 300)) {
+    const nowSeconds = Math.floor(nowMs / 1000);
+    if (parsed.exp <= nowSeconds) {
+      if (!options.allowExpired) return null;
+      const maxExpired = Math.max(0, options.maxExpiredSeconds ?? 180 * 24 * 3600);
+      if (parsed.exp <= nowSeconds - maxExpired) return null;
+    }
+    if (parsed.iat !== undefined && (typeof parsed.iat !== "number" || parsed.iat > nowSeconds + 300)) {
       return null;
     }
     return parsed.sub;
@@ -105,14 +123,10 @@ export async function loadOrCreateAuthSecret(
   }
   const generated = randomBytes(32).toString("hex");
   await mkdir(dirname(filePath), { recursive: true });
-  try {
-    await writeFile(filePath, generated + "\n", { encoding: "utf8", mode: 0o600, flag: "wx" });
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-    const fromFile = (await readFile(filePath, "utf8")).trim();
-    if (fromFile.length < 16) throw new Error("auth-secret 文件内容过短或损坏");
-    await chmod(filePath, 0o600).catch(() => undefined);
-    return fromFile;
-  }
-  return generated;
+  const published = await publishFileExclusive(filePath, generated + "\n", 0o600);
+  if (published) return generated;
+  const fromFile = (await readFile(filePath, "utf8")).trim();
+  if (fromFile.length < 16) throw new Error("auth-secret 文件内容过短或损坏");
+  await chmod(filePath, 0o600).catch(() => undefined);
+  return fromFile;
 }

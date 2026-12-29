@@ -28,21 +28,25 @@ self.addEventListener("activate", (event) => {
   event.waitUntil(
     (async () => {
       const cache = await caches.open(CACHE_NAME);
-      if (!(await cache.match("/index.html"))) {
-        throw new Error("应用壳缓存不完整，保留旧版本");
-      }
-      const keys = await caches.keys();
-      await Promise.all(
-        keys
-          .filter((key) => key.startsWith("chelaile-shell-") && key !== CACHE_NAME)
-          .map((key) => caches.delete(key))
-      );
-      await self.clients.claim();
+      let hasShell = false;
       try {
-        await retryPendingRefresh();
+        hasShell = Boolean(await cache.match("/index.html"));
       } catch {
-        // 保留 pending，等待下次页面打开或 SW 再次激活
+        hasShell = false;
       }
+      // 缓存缺失（例如浏览器中途清掉缓存）不应让激活失败，否则新 SW 永远无法接管。
+      // 只有确认新应用壳完整时才删除旧缓存，避免把仍可离线使用的旧壳一并删掉。
+      if (hasShell) {
+        const keys = await caches.keys();
+        await Promise.all(
+          keys
+            .filter((key) => key.startsWith("chelaile-shell-") && key !== CACHE_NAME)
+            .map((key) => caches.delete(key))
+        );
+      }
+      await self.clients.claim();
+      // 不在这里等待网络重试，避免网络慢时阻塞 SW 激活；待同步订阅会在
+      // push 事件、页面消息或页面下次打开时重试。
     })()
   );
 });
@@ -150,7 +154,22 @@ self.addEventListener("message", (event) => {
     return;
   }
   if (type === "PUSH_REFRESH_SYNCED") {
-    event.waitUntil(kvDelete(PENDING_REFRESH_KEY).catch(() => undefined));
+    const endpoint = typeof event.data.endpoint === "string" ? event.data.endpoint : "";
+    event.waitUntil(
+      (async () => {
+        if (!endpoint) return;
+        const pending = await kvGet(PENDING_REFRESH_KEY).catch(() => undefined);
+        const pendingEndpoint =
+          pending && pending.subscription && typeof pending.subscription.endpoint === "string"
+            ? pending.subscription.endpoint
+            : "";
+        // 只清理与页面刚刚成功同步的同一个订阅；若期间又发生了订阅轮换，
+        // pending 里保存的是更新的订阅，必须保留给后续重试。
+        if (pendingEndpoint && pendingEndpoint === endpoint) {
+          await kvDelete(PENDING_REFRESH_KEY).catch(() => undefined);
+        }
+      })()
+    );
     return;
   }
   if (type === "RETRY_PUSH_REFRESH") {
@@ -270,8 +289,38 @@ function notifyClients(message) {
   });
 }
 
-async function sendSubscriptionRefresh(payload, token) {
-  const response = await fetch(REFRESH_ENDPOINT, {
+async function refreshClientAuthInSw() {
+  const auth = await kvGet("clientAuth");
+  if (!auth || typeof auth.token !== "string" || !auth.token) return null;
+  const response = await fetch("/api/client/refresh", {
+    method: "POST",
+    headers: { Accept: "application/json", Authorization: "Bearer " + auth.token }
+  });
+  if (!response.ok) return null;
+  let body;
+  try {
+    body = await response.json();
+  } catch {
+    return null;
+  }
+  if (
+    !body ||
+    !body.ok ||
+    !body.data ||
+    typeof body.data.clientId !== "string" ||
+    typeof body.data.token !== "string" ||
+    !body.data.clientId ||
+    !body.data.token
+  ) {
+    return null;
+  }
+  const next = { clientId: body.data.clientId, token: body.data.token };
+  await kvSet("clientAuth", next);
+  return next;
+}
+
+async function sendSubscriptionRefresh(payload, token, allowRefresh = true) {
+  let response = await fetch(REFRESH_ENDPOINT, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -279,6 +328,22 @@ async function sendSubscriptionRefresh(payload, token) {
     },
     body: JSON.stringify(payload)
   });
+  if (response.status === 401 && allowRefresh) {
+    const refreshed = await refreshClientAuthInSw();
+    if (!refreshed) {
+      const error = new Error("客户端令牌已过期且刷新失败");
+      error.authUnavailable = true;
+      throw error;
+    }
+    response = await fetch(REFRESH_ENDPOINT, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer " + refreshed.token
+      },
+      body: JSON.stringify(payload)
+    });
+  }
   if (!response.ok) throw new Error("更新服务端推送订阅失败（" + response.status + "）");
   return response;
 }
@@ -296,6 +361,8 @@ async function sendSubscriptionRefreshWithRetry(payload, token) {
       return;
     } catch (err) {
       lastError = err;
+      // 令牌无法刷新时重试没有意义，保留 pending 等页面打开后恢复会话。
+      if (err && err.authUnavailable) throw err;
       if (attempt < 2) await wait(300 * (attempt + 1));
     }
   }

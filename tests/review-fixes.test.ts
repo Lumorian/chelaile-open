@@ -4,7 +4,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createCipheriv, createECDH, randomBytes } from "node:crypto";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
@@ -17,16 +17,18 @@ import {
   ReminderEngine,
   ReminderStore,
   ReminderValidationError,
+  loadOrCreateVapid,
   validateReminderInput,
   validateSubscription
 } from "../packages/server/src/reminders.ts";
 import type { ReminderInput } from "../packages/server/src/reminders.ts";
-import { signClientToken, verifyClientToken } from "../packages/server/src/auth.ts";
+import { loadOrCreateAuthSecret, signClientToken, verifyClientToken } from "../packages/server/src/auth.ts";
 import { RateLimiter } from "../packages/server/src/ratelimit.ts";
 import { TtlCache } from "../packages/server/src/cache.ts";
 import { generateVapidKeys, toBase64Url } from "../packages/server/src/webpush.ts";
 import type { PushSendResult } from "../packages/server/src/webpush.ts";
 import { createApp } from "../packages/server/src/app.ts";
+import * as routes from "../packages/server/src/routes.ts";
 import { ApiClientError, request } from "../apps/web/src/api.ts";
 import { reminderOptionsForOrder } from "../apps/web/src/lib/reminderOptions.ts";
 
@@ -249,21 +251,35 @@ test("TtlCache：覆盖已有 key 不误删其他条目", () => {
 });
 
 async function startHttp(options: {
-  trustProxy?: boolean;
+  trustProxy?: boolean | number;
   rateLimits?: Record<string, { limit: number; windowMs: number }>;
+  allowedOrigins?: string[];
+  authSecret?: string;
+  webFiles?: Record<string, string>;
+  client?: ChelaileClient;
+  cache?: TtlCache;
+  now?: () => number;
 }) {
   const dir = await mkdtemp(join(tmpdir(), "chelaile-http2-"));
+  for (const [name, contents] of Object.entries(options.webFiles ?? {})) {
+    const target = join(dir, name);
+    await mkdir(join(target, ".."), { recursive: true });
+    await writeFile(target, contents, "utf8");
+  }
   const store = new ReminderStore(join(dir, "reminders.json"));
   await store.load();
   const app = createApp({
     store,
     vapid: { ...generateVapidKeys(), subject: "mailto:test@example.com" },
-    authSecret: "0123456789abcdef0123456789abcdef",
-    client: {} as unknown as ChelaileClient,
+    authSecret: options.authSecret ?? "0123456789abcdef0123456789abcdef",
+    client: options.client ?? ({} as unknown as ChelaileClient),
+    cache: options.cache,
+    now: options.now,
     webDist: dir,
     logger: () => {},
     logEnabled: false,
     trustProxy: options.trustProxy,
+    allowedOrigins: options.allowedOrigins,
     rateLimits: options.rateLimits as never,
     sendPush: (async () => ({ ok: false, status: 502 })) as unknown as (
       ...args: never[]
@@ -373,6 +389,18 @@ test("ReminderEngine：lastCheckedAt 首次落盘、60 秒内节流不重复写�
     assert.equal(saveCalls, 2, "超过 60 秒后落盘最新检查时间");
     const saved = JSON.parse(await readFile(file, "utf8")) as { reminders: Array<{ id: string; lastCheckedAt?: number }> };
     assert.equal(saved.reminders.find((r) => r.id === record.id)?.lastCheckedAt, now);
+
+    // 同规则再次 add 会清空 lastCheckedAt/重置重试；新检查必须立即落盘，
+    // 不能沿用 persistedCheckAt 里的旧时间被 60 秒节流跳过。
+    now += 15_000;
+    store.add(makeInput({ stationOrder: 5, advance: 1 }), now);
+    await engine.tick();
+    assert.equal(saveCalls, 3, "更新提醒后首次检查应立即落盘");
+    assert.equal(record.lastCheckedAt, now);
+    const savedAgain = JSON.parse(await readFile(file, "utf8")) as {
+      reminders: Array<{ id: string; lastCheckedAt?: number }>;
+    };
+    assert.equal(savedAgain.reminders.find((r) => r.id === record.id)?.lastCheckedAt, now);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -470,5 +498,397 @@ test("API 客户端：响应体读取阶段超时也会中止并返回 408", asy
     globalThis.fetch = originalFetch;
     if (originalWindow === undefined) delete (globalThis as { window?: unknown }).window;
     else (globalThis as { window?: unknown }).window = originalWindow;
+  }
+});
+
+
+test("RateLimiter：达到 key 容量后拒绝新 key（fail-closed），不淘汰活跃桶；过期后可清理恢复", () => {
+  let now = 1_000_000;
+  const limiter = new RateLimiter(
+    {
+      register: { limit: 100, windowMs: 60_000 },
+      pushTest: { limit: 100, windowMs: 60_000 },
+      refresh: { limit: 100, windowMs: 60_000 },
+      read: { limit: 10, windowMs: 60_000 },
+      write: { limit: 100, windowMs: 60_000 }
+    },
+    () => now,
+    2
+  );
+  assert.equal(limiter.check("read", "a").allowed, true);
+  assert.equal(limiter.check("read", "b").allowed, true);
+  assert.equal(limiter.check("read", "c").allowed, false, "容量满且活跃窗口内应拒绝新 key");
+  assert.equal(limiter.check("read", "a").allowed, true, "已有活跃桶不能被淘汰");
+  now += 61_000;
+  assert.equal(limiter.check("read", "c").allowed, true, "过期清理后应允许新 key");
+});
+
+test("并发原子创建：auth/VAPID 首次生成只发布一份完整文件，所有调用者拿到的密钥一致", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "chelaile-atomic-"));
+  try {
+    const secretFile = join(dir, "auth-secret");
+    const secrets = await Promise.all(
+      Array.from({ length: 8 }, () => loadOrCreateAuthSecret(secretFile, {}))
+    );
+    assert.equal(new Set(secrets).size, 1);
+    assert.equal(secrets[0].length, 64);
+    assert.equal((await readFile(secretFile, "utf8")).trim(), secrets[0]);
+
+    const vapidFile = join(dir, "vapid.json");
+    const vapids = await Promise.all(
+      Array.from({ length: 8 }, () => loadOrCreateVapid(vapidFile, {}))
+    );
+    assert.equal(new Set(vapids.map((v) => v.publicKey)).size, 1);
+    assert.equal(new Set(vapids.map((v) => v.privateKey)).size, 1);
+    const saved = JSON.parse(await readFile(vapidFile, "utf8")) as { publicKey: string; privateKey: string };
+    assert.equal(saved.publicKey, vapids[0].publicKey);
+    assert.equal(saved.privateKey, vapids[0].privateKey);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("HTTP token 刷新：允许宽限过期 token 换取同 clientId 新 token，无效/超宽限拒绝", async () => {
+  const secret = "refresh-test-secret-0123456789abcdef";
+  const nowMs = 1_700_000_000_000;
+  const ctx = await startHttp({ authSecret: secret, now: () => nowMs });
+  try {
+    const expiredToken = signClientToken("c-keep", secret, { nowMs: nowMs - 120_000, ttlSeconds: 60 });
+    assert.equal(verifyClientToken(expiredToken, secret, nowMs), null, "expired token 普通校验应失败");
+    assert.equal(verifyClientToken(expiredToken, secret, nowMs, { allowExpired: true }), "c-keep");
+
+    const refresh = (token?: string) =>
+      fetch(ctx.base + "/api/client/refresh", {
+        method: "POST",
+        headers: token ? { Authorization: "Bearer " + token } : {}
+      });
+
+    const ok = await refresh(expiredToken);
+    assert.equal(ok.status, 200);
+    const body = (await ok.json()) as { ok: boolean; data: { clientId: string; token: string } };
+    assert.equal(body.ok, true);
+    assert.equal(body.data.clientId, "c-keep");
+    assert.notEqual(body.data.token, expiredToken);
+    assert.equal(verifyClientToken(body.data.token, secret, nowMs), "c-keep");
+
+    const tooOld = signClientToken("c-old", secret, {
+      nowMs: nowMs - 181 * 24 * 3600 * 1000,
+      ttlSeconds: 60
+    });
+    assert.equal((await refresh(tooOld)).status, 401, "超过 180 天宽限期不能刷新");
+    assert.equal((await refresh("bad.token")).status, 401);
+    assert.equal((await refresh()).status, 401);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("API 客户端：401 优先刷新保留 clientId，刷新失败才清理并重新注册重试", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalWindow = (globalThis as { window?: unknown }).window;
+  const originalLocalStorageDescriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const storage = new Map<string, string>([
+    ["chelaile.clientAuth", JSON.stringify({ clientId: "c-keep", token: "old.token" })]
+  ]);
+  const calls: Array<{ url: string; method: string; authorization: string | undefined; body: string | undefined }> = [];
+  (globalThis as { window?: unknown }).window = {
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis)
+  };
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    writable: true,
+    value: {
+      getItem(key: string) {
+        return storage.get(key) ?? null;
+      },
+      setItem(key: string, value: string) {
+        storage.set(key, value);
+      },
+      removeItem(key: string) {
+        storage.delete(key);
+      }
+    }
+  });
+  let stage = 1;
+  try {
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      const authorization = headers.Authorization;
+      calls.push({ url, method, authorization, body: init?.body as string | undefined });
+      if (stage === 1) {
+        if (url.endsWith("/api/reminders") && authorization === "Bearer old.token") {
+          return new Response(JSON.stringify({ ok: false, error: "未授权" }), { status: 401 });
+        }
+        if (url.endsWith("/api/client/refresh")) {
+          if (authorization !== "Bearer old.token") {
+            return new Response(JSON.stringify({ ok: false, error: "未授权" }), { status: 401 });
+          }
+          return new Response(
+            JSON.stringify({ ok: true, data: { clientId: "c-keep", token: "new.token" } }),
+            { status: 200 }
+          );
+        }
+        if (url.endsWith("/api/reminders") && authorization === "Bearer new.token") {
+          return new Response(JSON.stringify({ ok: true, data: { reminders: [] } }), { status: 200 });
+        }
+      } else {
+        if (url.endsWith("/api/client/refresh")) {
+          return new Response(JSON.stringify({ ok: false, error: "未授权" }), { status: 401 });
+        }
+        if (url.endsWith("/api/client/register") && method === "POST") {
+          return new Response(
+            JSON.stringify({ ok: true, data: { clientId: "c-fresh", token: "reg.token" } }),
+            { status: 201 }
+          );
+        }
+        if (url.endsWith("/api/reminders") && authorization === "Bearer reg.token") {
+          return new Response(JSON.stringify({ ok: true, data: { reminders: [] } }), { status: 200 });
+        }
+        if (url.endsWith("/api/reminders")) {
+          return new Response(JSON.stringify({ ok: false, error: "未授权" }), { status: 401 });
+        }
+      }
+      throw new Error("unexpected fetch " + url + " (" + method + ", " + authorization + ")");
+    }) as typeof fetch;
+
+    const data = await request<{ reminders: unknown[] }>("GET", "/api/reminders", {}, undefined, {
+      auth: true
+    });
+    assert.deepEqual(data, { reminders: [] });
+    assert.equal(calls.length, 3);
+    assert.equal(calls[0].url, "/api/reminders");
+    assert.equal(calls[0].authorization, "Bearer old.token");
+    assert.equal(calls[1].url, "/api/client/refresh");
+    assert.equal(calls[1].method, "POST");
+    assert.equal(calls[1].authorization, "Bearer old.token", "刷新接口必须携带原 token");
+    assert.equal(calls[2].url, "/api/reminders");
+    assert.equal(calls[2].authorization, "Bearer new.token");
+    const stored = JSON.parse(storage.get("chelaile.clientAuth") ?? "{}") as { clientId?: string; token?: string };
+    assert.equal(stored.clientId, "c-keep");
+    assert.equal(stored.token, "new.token");
+
+    // 刷新失败时清掉旧凭证并重新注册一次，随后用新 token 重试原请求。
+    stage = 2;
+    calls.length = 0;
+    const secondData = await request<{ reminders: unknown[] }>("GET", "/api/reminders", {}, undefined, {
+      auth: true
+    });
+    assert.deepEqual(secondData, { reminders: [] });
+    assert.deepEqual(
+      calls.map((c) => [c.method, c.url, c.authorization]),
+      [
+        ["GET", "/api/reminders", "Bearer new.token"],
+        ["POST", "/api/client/refresh", "Bearer new.token"],
+        ["POST", "/api/client/register", undefined],
+        ["GET", "/api/reminders", "Bearer reg.token"]
+      ]
+    );
+    const storedAfterFailure = JSON.parse(storage.get("chelaile.clientAuth") ?? "{}") as {
+      clientId?: string;
+      token?: string;
+    };
+    assert.equal(storedAfterFailure.clientId, "c-fresh");
+    assert.equal(storedAfterFailure.token, "reg.token");
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalWindow === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = originalWindow;
+    if (originalLocalStorageDescriptor) {
+      Object.defineProperty(globalThis, "localStorage", originalLocalStorageDescriptor);
+    } else {
+      delete (globalThis as unknown as Record<string, unknown>).localStorage;
+    }
+  }
+});
+
+test("HTTP CORS/预检：仅放行显式白名单 origin，始终带 Vary: Origin，预检 204", async () => {
+  const ctx = await startHttp({ allowedOrigins: ["https://app.example.com"] });
+  try {
+    const preflight = await fetch(ctx.base + "/api/health", {
+      method: "OPTIONS",
+      headers: {
+        Origin: "https://app.example.com",
+        "Access-Control-Request-Method": "GET",
+        "Access-Control-Request-Headers": "authorization"
+      }
+    });
+    assert.equal(preflight.status, 204);
+    assert.equal(preflight.headers.get("access-control-allow-origin"), "https://app.example.com");
+    assert.match(preflight.headers.get("vary") ?? "", /Origin/i);
+
+    const allowed = await fetch(ctx.base + "/api/health", {
+      headers: { Origin: "https://app.example.com" }
+    });
+    assert.equal(allowed.headers.get("access-control-allow-origin"), "https://app.example.com");
+
+    const blocked = await fetch(ctx.base + "/api/health", {
+      headers: { Origin: "https://app.example.com.evil.test" }
+    });
+    assert.equal(blocked.headers.get("access-control-allow-origin"), null);
+    assert.match(blocked.headers.get("vary") ?? "", /Origin/i);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("HTTP 代理多跳：trustProxy 数字按右侧可信层数取真实客户端，独立限流且同客户端共享桶", async () => {
+  const ctx = await startHttp({
+    trustProxy: 2,
+    rateLimits: {
+      register: { limit: 100, windowMs: 60_000 },
+      pushTest: { limit: 1, windowMs: 60_000 },
+      refresh: { limit: 100, windowMs: 60_000 },
+      read: { limit: 100, windowMs: 60_000 },
+      write: { limit: 100, windowMs: 60_000 }
+    }
+  });
+  try {
+    const post = (xff: string) =>
+      fetch(ctx.base + "/api/push/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Forwarded-For": xff },
+        body: JSON.stringify(makeSubscription())
+      });
+    assert.equal((await post("9.9.9.9, 8.8.8.8")).status, 401);
+    assert.equal((await post("7.7.7.7, 8.8.8.8")).status, 401, "不同真实客户端应有独立桶");
+    assert.equal((await post("9.9.9.9, 8.8.4.4")).status, 429, "同一真实客户端即使尾代理不同也应共享桶");
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("HTTP 静态资源：缺失带扩展名资源返回 404，无扩展名前端路由才回退 index.html", async () => {
+  const ctx = await startHttp({
+    webFiles: {
+      "index.html": "<!DOCTYPE html><html><body>app-shell</body></html>",
+      "assets/app.js": "console.log('app');"
+    }
+  });
+  try {
+    const missing = await fetch(ctx.base + "/assets/missing.js");
+    assert.equal(missing.status, 404);
+    const missingText = await missing.text();
+    assert.equal(missingText.includes("<!DOCTYPE"), false, "缺失 JS 不应回退为 HTML");
+
+    const spa = await fetch(ctx.base + "/some/frontend/route");
+    assert.equal(spa.status, 200);
+    assert.match(spa.headers.get("content-type") ?? "", /text\/html/);
+    assert.match(await spa.text(), /app-shell/);
+
+    const asset = await fetch(ctx.base + "/assets/app.js");
+    assert.equal(asset.status, 200);
+    assert.match(asset.headers.get("content-type") ?? "", /javascript/);
+    assert.match(asset.headers.get("cache-control") ?? "", /immutable/);
+
+    const apiMissing = await fetch(ctx.base + "/api/missing");
+    assert.equal(apiMissing.status, 404);
+    assert.equal((await apiMissing.text()).includes("DOCTYPE"), false);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("routes.lineDetail 缓存：区分城市/方向，geo 变化复用同一缓存且只调一次上游", async () => {
+  let calls = 0;
+  const seenGeo: unknown[] = [];
+  const client = {
+    async getLineDetail(params: { geo?: unknown }) {
+      calls += 1;
+      seenGeo.push(params.geo);
+      return {
+        line: { lineId: "L1", name: "38路", startSn: "A", endSn: "B", state: 0, desc: "" },
+        stations: [],
+        buses: [],
+        targetOrder: 5,
+        predictionText: "",
+        depDesc: "",
+        realData: false
+      };
+    }
+  } as unknown as ChelaileClient;
+  const ctx: routes.RequestContext = { client, cache: new TtlCache(10) };
+  const base = {
+    lineId: "L1",
+    lineName: "38路",
+    direction: "0",
+    stationName: "A站",
+    nextStationName: "B站",
+    targetOrder: "5"
+  };
+  const first = await routes.lineDetail(ctx, "241", { ...base, geo: { lat: 24.1, lng: 113.1 } });
+  const second = await routes.lineDetail(ctx, "241", { ...base, geo: { lat: 39.9, lng: 116.4 } });
+  assert.equal(calls, 1, "仅 geo 不同应命中同一缓存");
+  assert.equal(second.cached, true);
+  assert.deepEqual(seenGeo, [{ lat: 24.1, lng: 113.1 }]);
+  assert.deepEqual(second.data, first.data);
+
+  await routes.lineDetail(ctx, "241", { ...base, direction: "1", geo: { lat: 24.1, lng: 113.1 } });
+  assert.equal(calls, 2, "方向不同必须分开缓存");
+  await routes.lineDetail(ctx, "006", { ...base, geo: { lat: 24.1, lng: 113.1 } });
+  assert.equal(calls, 3, "城市不同必须分开缓存");
+});
+
+test("ReminderEngine：检查/发送期间被删除或过期的提醒不会误推送或写回", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "chelaile-concurrent-"));
+  const store = new ReminderStore(join(dir, "reminders.json"));
+  await store.load();
+  let now = 1_700_000_000_000;
+  let phase: "check-delete" | "check-expire" | "send-delete" = "check-delete";
+  let sendCalls = 0;
+  const engine = new ReminderEngine({
+    store,
+    now: () => now,
+    check: async (record) => {
+      if (phase === "check-delete") {
+        store.remove(record.id, record.clientId);
+      } else if (phase === "check-expire") {
+        now += 2 * 60_000;
+      }
+      return [{ order: Math.max(1, record.stationOrder - 1) } as BusInfo];
+    },
+    send: async (subscription) => {
+      sendCalls += 1;
+      if (phase === "send-delete") {
+        const current = store.reminders.find((r) => r.subscription.endpoint === subscription.endpoint);
+        if (current) store.remove(current.id, current.clientId);
+      }
+      return { ok: true, status: 201 };
+    }
+  });
+  try {
+    const deletedDuringCheck = store.add(
+      makeInput({ stationOrder: 5, advance: 1, ttlMinutes: 1 }),
+      now
+    );
+    deletedDuringCheck.subscription.endpoint = "https://fcm.googleapis.com/send/check-delete";
+    await engine.tick();
+    assert.equal(sendCalls, 0, "检查期间被删除不应推送");
+    assert.equal(store.reminders.some((r) => r.id === deletedDuringCheck.id), false);
+
+    phase = "check-expire";
+    const expiredDuringCheck = store.add(
+      makeInput({ stationOrder: 6, advance: 1, ttlMinutes: 1 }),
+      now
+    );
+    expiredDuringCheck.subscription.endpoint = "https://fcm.googleapis.com/send/check-expire";
+    await engine.tick();
+    assert.equal(sendCalls, 0, "检查期间过期不应推送");
+    assert.equal(expiredDuringCheck.status, "active", "过期标记留给 prune 处理，但本轮不能误发");
+
+    phase = "send-delete";
+    now += 60 * 60_000;
+    const deletedDuringSend = store.add(
+      makeInput({ stationOrder: 7, advance: 1, ttlMinutes: 60 }),
+      now
+    );
+    deletedDuringSend.subscription.endpoint = "https://fcm.googleapis.com/send/send-delete";
+    await engine.tick();
+    assert.equal(sendCalls, 1, "并发删除前已开始的推送可以完成");
+    assert.equal(store.reminders.some((r) => r.id === deletedDuringSend.id), false, "发送期间删除的记录不能被写回");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });

@@ -37,6 +37,15 @@ const allowedOrigins = (process.env.CHELAILE_ALLOWED_ORIGINS ?? "")
   .split(",")
   .map((origin) => origin.trim())
   .filter(Boolean);
+function parseTrustProxy(raw: string | undefined): boolean | number {
+  const value = (raw ?? "").trim().toLowerCase();
+  if (!value || value === "0" || value === "false") return false;
+  if (value === "true") return true;
+  const hops = Number(value);
+  if (Number.isInteger(hops) && hops >= 1 && hops <= 16) return hops;
+  return false;
+}
+
 const ttlDays = Number(process.env.CHELAILE_TOKEN_TTL_DAYS ?? 30);
 const tokenTtlSeconds =
   Number.isFinite(ttlDays) && ttlDays >= 1 ? Math.floor(ttlDays * 24 * 3600) : 30 * 24 * 3600;
@@ -50,7 +59,7 @@ const app = createApp({
   webDist: WEB_DIST,
   logger: (message) => console.log(message),
   logEnabled: LOG_ENABLED,
-  trustProxy: process.env.CHELAILE_TRUST_PROXY === "1",
+  trustProxy: parseTrustProxy(process.env.CHELAILE_TRUST_PROXY),
   allowedOrigins,
   tokenTtlSeconds
 });

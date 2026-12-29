@@ -101,7 +101,9 @@ export interface LineDetailParams {
 
 export async function lineDetail(ctx: RequestContext, cityId: string, p: LineDetailParams) {
   // 缓存 key 用 JSON 编码，避免自由文本里出现冒号造成不同请求撞 key；
-  // 同时包含城市、方向与经纬度，不同用户/上下行数据互不复用。
+  // 同时包含城市与方向，不同城市/上下行数据互不复用。
+  // 不把经纬度放入共享缓存 key：坐标由公开接口传入，无限变化会使缓存 key 膨胀
+  // 并放大上游请求。线路实时数据本身与坐标无关，距离字段只用于展示。
   const key = "detail:" + JSON.stringify([
     cityId,
     String(p.direction),
@@ -110,8 +112,7 @@ export async function lineDetail(ctx: RequestContext, cityId: string, p: LineDet
     p.lineName,
     p.stationName,
     p.nextStationName,
-    p.lineNo ?? "",
-    p.geo ? [Number(p.geo.lat.toFixed(4)), Number(p.geo.lng.toFixed(4))] : null
+    p.lineNo ?? ""
   ]);
   return wrap(ctx, key, TTL.detail, () => ctx.client.getLineDetail({ ...p, cityId }));
 }
