@@ -344,8 +344,8 @@ public class SearchScreen extends Screen {
         hint.setText(options == null || options.isEmpty()
                 ? "没有找到从当前位置到「" + target.name + "」的直达方案"
                 : "找到 " + options.size() + " 条从当前位置到「" + target.name + "」的直达方案");
-        TextView back = Ui.button(host, "返回搜索结果", Ui.SURFACE2, Ui.ACCENT, v -> renderPlaces(lastPlaces));
-        Ui.setButtonIcon(host, back, R.drawable.ic_arrow_back, Ui.ACCENT, 18);
+        Ui.IconButton back = Ui.iconButton(host, R.drawable.ic_arrow_back, "返回搜索结果",
+                Ui.SURFACE2, Ui.ACCENT, 18, v -> renderPlaces(lastPlaces));
         results.addView(back, Ui.matchWrap());
         section("从当前位置到「" + target.name + "」");
         if (options == null || options.isEmpty()) {
