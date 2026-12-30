@@ -189,13 +189,14 @@ public final class Ui {
         return d;
     }
 
+    /** 普通表面：高对比度下统一加 LINE 描边，避免白底/亮底表面边界消失。 */
+    public static GradientDrawable surface(Context c, int bg, float radiusPx) {
+        return highContrast ? stroke(bg, LINE, radiusPx, Math.max(1, dp(c, 1))) : round(bg, radiusPx);
+    }
+
     public static LinearLayout card(Context c) {
         LinearLayout l = column(c);
-        if (highContrast) {
-            l.setBackground(stroke(SURFACE, LINE, dp(c, 14), Math.max(1, dp(c, 1))));
-        } else {
-            l.setBackground(round(SURFACE, dp(c, 14)));
-        }
+        l.setBackground(surface(c, SURFACE, dp(c, 14)));
         int p = dp(c, 14);
         l.setPadding(p, p, p, p);
         return l;
@@ -217,9 +218,7 @@ public final class Ui {
     public static TextView button(Context c, String label, int bg, int fg, View.OnClickListener click) {
         TextView t = text(c, label, 14, fg, true);
         t.setGravity(android.view.Gravity.CENTER);
-        t.setBackground(highContrast && bg == SURFACE2
-                ? stroke(bg, LINE, dp(c, 10), Math.max(1, dp(c, 1)))
-                : round(bg, dp(c, 10)));
+        t.setBackground(surface(c, bg, dp(c, 10)));
         int ph = dp(c, 16), pv = dp(c, 10);
         t.setPadding(ph, pv, ph, pv);
         t.setClickable(true);
@@ -309,7 +308,7 @@ public final class Ui {
 
     public static TextView chip(Context c, String label, int bg, int fg) {
         TextView t = text(c, label, 11, fg, false);
-        t.setBackground(round(bg, dp(c, 8)));
+        t.setBackground(surface(c, bg, dp(c, 8)));
         int ph = dp(c, 7), pv = dp(c, 3);
         t.setPadding(ph, pv, ph, pv);
         return t;

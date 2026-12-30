@@ -68,10 +68,9 @@ public class SearchScreen extends Screen {
         input.setTextColor(Ui.TEXT);
         input.setTextSize(Ui.sp(host, 15));
         input.setSingleLine(true);
-        input.setBackground(Ui.round(Ui.SURFACE, Ui.dp(host, 10)));
+        input.setBackground(Ui.surface(host, Ui.SURFACE, Ui.dp(host, 10)));
         input.setPadding(Ui.dp(host, 12), Ui.dp(host, 8), Ui.dp(host, 12), Ui.dp(host, 8));
         input.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
-        input.setContentDescription("线路编号搜索输入框");
         input.setOnEditorActionListener((v, actionId, event) -> {
             doSearch(input.getText().toString());
             return true;
@@ -109,7 +108,6 @@ public class SearchScreen extends Screen {
         updateModeStyles();
         if (input != null) {
             input.setHint(place ? "地点/地标/公交站，如 天安门、韶关东站" : "线路号，如 38、101");
-            input.setContentDescription(place ? "地点或公交站搜索输入框" : "线路编号搜索输入框");
         }
         if (hint != null) {
             hint.setText(place
@@ -122,9 +120,9 @@ public class SearchScreen extends Screen {
 
     private void updateModeStyles() {
         if (lineTab == null) return;
-        lineTab.setBackground(Ui.round(placeMode ? Ui.SURFACE2 : Ui.ACCENT_DIM, Ui.dp(host, 10)));
+        lineTab.setBackground(Ui.surface(host, placeMode ? Ui.SURFACE2 : Ui.ACCENT_DIM, Ui.dp(host, 10)));
         lineTab.setTextColor(placeMode ? Ui.MUTED : Ui.ACCENT);
-        placeTab.setBackground(Ui.round(placeMode ? Ui.ACCENT_DIM : Ui.SURFACE2, Ui.dp(host, 10)));
+        placeTab.setBackground(Ui.surface(host, placeMode ? Ui.ACCENT_DIM : Ui.SURFACE2, Ui.dp(host, 10)));
         placeTab.setTextColor(placeMode ? Ui.ACCENT : Ui.MUTED);
         lineTab.setSelected(!placeMode);
         placeTab.setSelected(placeMode);

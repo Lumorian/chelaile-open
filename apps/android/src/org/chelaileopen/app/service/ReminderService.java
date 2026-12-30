@@ -65,12 +65,10 @@ public class ReminderService extends Service {
         NotificationChannel ongoing = new NotificationChannel(CHANNEL_ONGOING, "到站提醒（监控中）", NotificationManager.IMPORTANCE_LOW);
         ongoing.setDescription("正在监控公交车辆的位置");
         ongoing.setShowBadge(false);
-        ongoing.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
         nm.createNotificationChannel(ongoing);
         NotificationChannel alert = new NotificationChannel(CHANNEL_ALERT, "到站提醒（响铃）", NotificationManager.IMPORTANCE_HIGH);
         alert.setDescription("车辆即将到站时提醒你");
         alert.enableVibration(true);
-        alert.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
         nm.createNotificationChannel(alert);
     }
 
@@ -127,7 +125,7 @@ public class ReminderService extends Service {
                 .setOngoing(true)
                 .setShowWhen(false)
                 .setCategory(Notification.CATEGORY_PROGRESS)
-                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setVisibility(Notification.VISIBILITY_PRIVATE)
                 .addAction(new Notification.Action.Builder(null, "停止提醒", stopPi).build());
         if (Build.VERSION.SDK_INT >= 29) {
             startForeground(ONGOING_ID, b.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
@@ -199,7 +197,7 @@ public class ReminderService extends Service {
                 .setContentIntent(pi)
                 .setAutoCancel(true)
                 .setCategory(Notification.CATEGORY_REMINDER)
-                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setVisibility(Notification.VISIBILITY_PRIVATE)
                 .setPriority(Notification.PRIORITY_HIGH)
                 .setDefaults(Notification.DEFAULT_ALL);
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);

@@ -184,7 +184,7 @@ public class LineScreen extends Screen {
         renderMetaChips(line, null);
 
         planBox = Ui.column(host);
-        planBox.setBackground(Ui.round(Ui.ACCENT_DIM, Ui.dp(host, 10)));
+        planBox.setBackground(Ui.surface(host, Ui.ACCENT_DIM, Ui.dp(host, 10)));
         planBox.setPadding(Ui.dp(host, 10), Ui.dp(host, 9), Ui.dp(host, 10), Ui.dp(host, 9));
         planBox.setVisibility(View.GONE);
         LinearLayout.LayoutParams plp = Ui.matchWrap();
@@ -538,8 +538,11 @@ public class LineScreen extends Screen {
 
         Models.Bus bus = Format.nearestBus(d);
         int nearest = nearestOrder(d);
-        final int cellWidth = Ui.dp(host, 96);
-        final int cellHeight = Ui.dp(host, 158);
+        float fs = Math.max(1f, app.fontScale());
+        final int cellWidth = Ui.dp(host, 96f * fs);
+        final int cellHeight = Ui.dp(host, 158f + 48f * (fs - 1f));
+        final int markerHeight = Ui.dp(host, 18f * fs);
+        final int nameHeight = Ui.dp(host, 38f * fs);
 
         HorizontalScrollView scroller = new HorizontalScrollView(host);
         scroller.setHorizontalScrollBarEnabled(false);
@@ -557,7 +560,7 @@ public class LineScreen extends Screen {
             boolean isNearest = st.order == nearest;
             boolean isAlight = alightOrder > 0 && st.order == alightOrder;
             if (isNearest) focusIndex = index;
-            View cell = timelineCell(st, passed, busNext, isNearest, isAlight, bus);
+            View cell = timelineCell(st, passed, busNext, isNearest, isAlight, bus, markerHeight, nameHeight);
             track.addView(cell, new LinearLayout.LayoutParams(cellWidth, cellHeight));
             index++;
         }
@@ -579,8 +582,9 @@ public class LineScreen extends Screen {
         });
     }
 
-    /** 横向时间轴的单个站点格：站名、轨道圆点、状态标签。 */
-    private View timelineCell(Models.Stop s, boolean passed, boolean busNext, boolean nearest, boolean alight, Models.Bus bus) {
+    /** 横向时间轴的单个站点格：站名、轨道圆点、状态标签；尺寸随字号放大以免裁切。 */
+    private View timelineCell(Models.Stop s, boolean passed, boolean busNext, boolean nearest, boolean alight,
+                              Models.Bus bus, int markerHeight, int nameHeight) {
         LinearLayout cell = Ui.column(host);
         cell.setGravity(Gravity.CENTER_HORIZONTAL);
         cell.setPadding(Ui.dp(host, 2), Ui.dp(host, 4), Ui.dp(host, 2), Ui.dp(host, 2));
@@ -598,13 +602,13 @@ public class LineScreen extends Screen {
         } else if (alight) {
             addCellMarker(topRow, R.drawable.ic_flag, "下车站", Ui.ORANGE);
         }
-        cell.addView(topRow, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(host, 18)));
+        cell.addView(topRow, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, markerHeight));
 
         TextView name = Ui.text(host, s.sn, 12, passed ? Ui.FAINT : Ui.TEXT, nearest || busNext);
         name.setGravity(Gravity.CENTER);
         name.setMaxLines(2);
         name.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        cell.addView(name, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(host, 38)));
+        cell.addView(name, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, nameHeight));
 
         FrameLayout rail = new FrameLayout(host);
         View line = new View(host);
@@ -626,8 +630,8 @@ public class LineScreen extends Screen {
             String dist = nearestDistance > 0 ? Geo.formatDistance(nearestDistance) : "";
             String label = dist.isEmpty() ? "你在这" : "你在这（" + dist + "）";
             TextView chip = Ui.chip(host, label, Ui.ACCENT_DIM, Ui.GREEN);
-            chip.setSingleLine(true);
-            chip.setEllipsize(TextUtils.TruncateAt.END);
+            chip.setMaxLines(2);
+            chip.setGravity(Gravity.CENTER);
             cell.addView(chip, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         } else if (busNext) {
             TextView chip = Ui.chip(host, "车辆下一站", Ui.ACCENT_DIM, Ui.ACCENT);
