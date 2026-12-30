@@ -164,6 +164,7 @@ public class LineScreen extends Screen {
         LinearLayout card = Ui.card(host);
         LinearLayout top = Ui.row(host);
         nameView = Ui.text(host, displayName(line), 26, Ui.TEXT, true);
+        Ui.heading(nameView);
         top.addView(nameView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         favButton = Ui.button(host, "", Ui.SURFACE2, Ui.MUTED, v -> toggleFavorite());
         renderFavoriteButton();
@@ -171,6 +172,7 @@ public class LineScreen extends Screen {
         card.addView(top);
 
         directionView = Ui.text(host, directionText(), 14, Ui.TEXT, false);
+        setDirectionA11y(directionView, line.startSn, line.endSn);
         LinearLayout.LayoutParams dLp = Ui.matchWrap();
         dLp.topMargin = Ui.dp(host, 6);
         card.addView(directionView, dLp);
@@ -211,6 +213,13 @@ public class LineScreen extends Screen {
         return s + "  →  " + e;
     }
 
+    private void setDirectionA11y(TextView view, String start, String end) {
+        String s = start == null ? "" : start;
+        String e = end == null ? "" : end;
+        if (s.isEmpty() && e.isEmpty()) view.setContentDescription(null);
+        else view.setContentDescription("从 " + s + " 开往 " + e);
+    }
+
     private void renderMetaChips(Models.Line l, Models.Detail d) {
         metaFlow.removeAllViews();
         List<String> parts = new ArrayList<>();
@@ -229,6 +238,8 @@ public class LineScreen extends Screen {
         boolean fav = app.isFavorite(line.lineId);
         favButton.setText(fav ? "已收藏" : "收藏");
         favButton.setTextColor(fav ? Ui.ORANGE : Ui.MUTED);
+        favButton.setSelected(fav);
+        favButton.setContentDescription(fav ? "已收藏，点按取消收藏" : "收藏，点按加入关注");
         Ui.setButtonIcon(host, favButton, fav ? R.drawable.ic_star_filled : R.drawable.ic_nav_star,
                 fav ? Ui.ORANGE : Ui.MUTED, 18);
     }
@@ -324,6 +335,7 @@ public class LineScreen extends Screen {
                     if (result == null) {
                         etaView.setText("没有取到线路数据");
                         etaSubView.setText("可能线路已调整，返回重新搜索试试");
+                        Ui.announce(etaView, "没有取到线路数据，可能线路已调整");
                         return;
                     }
                     detail = result;
@@ -364,6 +376,7 @@ public class LineScreen extends Screen {
                     etaView.setText("加载失败");
                     etaSubView.setText(friendly(error));
                     updatedView.setText("下拉返回重试");
+                    Ui.announce(etaView, "加载失败，" + friendly(error));
                 });
     }
 
@@ -396,6 +409,7 @@ public class LineScreen extends Screen {
         Models.Line l = d.line != null && !d.line.name.isEmpty() ? d.line : line;
         nameView.setText(displayName(l));
         directionView.setText((l.startSn == null ? "" : l.startSn) + "  →  " + (l.endSn == null ? "" : l.endSn));
+        setDirectionA11y(directionView, l.startSn, l.endSn);
         metaFlow.removeAllViews();
         renderMetaChips(l, d);
 
@@ -463,7 +477,9 @@ public class LineScreen extends Screen {
         }
         busesBox.setVisibility(View.VISIBLE);
         LinearLayout head = Ui.row(host);
-        head.addView(Ui.text(host, "车辆位置", 15, Ui.TEXT, true), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView busesTitle = Ui.text(host, "车辆位置", 15, Ui.TEXT, true);
+        Ui.heading(busesTitle);
+        head.addView(busesTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         head.addView(Ui.chip(host, d.buses.size() + " 辆在路上", Ui.SURFACE2, Ui.MUTED));
         busesBox.addView(head);
 
@@ -498,7 +514,9 @@ public class LineScreen extends Screen {
     private void renderTimeline(Models.Detail d) {
         timelineBox.removeAllViews();
         LinearLayout head = Ui.row(host);
-        head.addView(Ui.text(host, "线路时间轴", 15, Ui.TEXT, true), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView timelineTitle = Ui.text(host, "线路时间轴", 15, Ui.TEXT, true);
+        Ui.heading(timelineTitle);
+        head.addView(timelineTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         head.addView(Ui.chip(host, "共 " + d.stops.size() + " 站", Ui.SURFACE2, Ui.MUTED));
         timelineBox.addView(head);
 
@@ -622,6 +640,20 @@ public class LineScreen extends Screen {
         } else {
             cell.addView(Ui.text(host, " ", 10, Ui.FAINT, false));
         }
+        String status;
+        if (busNext) {
+            double dist = bus == null ? -1 : (bus.distanceToSc > 0 ? bus.distanceToSc : bus.distanceToWaitStn);
+            status = dist > 0 ? "车辆下一站，距 " + Geo.formatDistance((int) dist) : "车辆下一站，即将到站";
+        } else if (nearest) {
+            status = "你在这" + (nearestDistance > 0 ? "，距离 " + Geo.formatDistance(nearestDistance) : "");
+        } else if (alight) {
+            status = "下车站";
+        } else if (passed) {
+            status = "已过站";
+        } else {
+            status = "未到";
+        }
+        Ui.accessibleButton(cell, s.sn + "，" + status + "，点按设置上下车提醒");
         return cell;
     }
 
@@ -640,7 +672,9 @@ public class LineScreen extends Screen {
         String stationName = target == null ? "" : target.sn;
         historyBox.setVisibility(View.VISIBLE);
         LinearLayout head = Ui.row(host);
-        head.addView(Ui.text(host, "历史到站（本机记录）", 15, Ui.TEXT, true), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView historyTitle = Ui.text(host, "历史到站（本机记录）", 15, Ui.TEXT, true);
+        Ui.heading(historyTitle);
+        head.addView(historyTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         head.addView(Ui.chip(host, "仅本机", Ui.SURFACE2, Ui.MUTED));
         historyBox.addView(head);
 
@@ -734,7 +768,9 @@ public class LineScreen extends Screen {
         }
         timetableBox.setVisibility(View.VISIBLE);
         LinearLayout head = Ui.row(host);
-        head.addView(Ui.text(host, "发车时刻表", 15, Ui.TEXT, true), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView timetableTitle = Ui.text(host, "发车时刻表", 15, Ui.TEXT, true);
+        Ui.heading(timetableTitle);
+        head.addView(timetableTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         head.addView(Ui.chip(host, "首站", Ui.SURFACE2, Ui.MUTED));
         timetableBox.addView(head);
         if (!timetable.timeTip.isEmpty()) {
@@ -805,7 +841,9 @@ public class LineScreen extends Screen {
             if (summary.isEmpty()) return;
             summaryBox.removeAllViews();
             summaryBox.setVisibility(View.VISIBLE);
-            summaryBox.addView(Ui.text(host, "线路信息", 15, Ui.TEXT, true));
+            TextView summaryTitle = Ui.text(host, "线路信息", 15, Ui.TEXT, true);
+            Ui.heading(summaryTitle);
+            summaryBox.addView(summaryTitle);
             TextView body = Ui.text(host, summary, 12, Ui.MUTED, false);
             LinearLayout.LayoutParams lp = Ui.matchWrap();
             lp.topMargin = Ui.dp(host, 6);
@@ -818,6 +856,7 @@ public class LineScreen extends Screen {
         LinearLayout item = Ui.row(host);
         View dot = new View(host);
         dot.setBackground(Ui.round(color, Ui.dp(host, 4)));
+        Ui.decorative(dot);
         LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(Ui.dp(host, 8), Ui.dp(host, 8));
         dlp.rightMargin = Ui.dp(host, 5);
         item.addView(dot, dlp);
@@ -828,6 +867,7 @@ public class LineScreen extends Screen {
     private View legendIcon(int resId, String label, int color) {
         LinearLayout item = Ui.row(host);
         ImageView icon = Ui.image(host, resId, color);
+        Ui.decorative(icon);
         LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(Ui.dp(host, 13), Ui.dp(host, 13));
         ilp.rightMargin = Ui.dp(host, 4);
         item.addView(icon, ilp);
@@ -837,6 +877,7 @@ public class LineScreen extends Screen {
 
     private void addCellMarker(LinearLayout row, int iconRes, String label, int color) {
         ImageView icon = Ui.image(host, iconRes, color);
+        Ui.decorative(icon);
         LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(Ui.dp(host, 11), Ui.dp(host, 11));
         ilp.rightMargin = Ui.dp(host, 3);
         row.addView(icon, ilp);

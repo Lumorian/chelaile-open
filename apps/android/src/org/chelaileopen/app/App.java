@@ -132,6 +132,15 @@ public class App extends Application {
         prefs.edit().putBoolean("lightMode", light).apply();
     }
 
+    /** 高对比度：增强文字与背景对比，并给卡片/按钮补边框。 */
+    public boolean highContrast() {
+        return prefs.getBoolean("highContrast", false);
+    }
+
+    public void setHighContrast(boolean enabled) {
+        prefs.edit().putBoolean("highContrast", enabled).apply();
+    }
+
     /** 字号倍数：标准 1.0、大 1.15、特大 1.3、超大 1.5。 */
     public float fontScale() {
         return prefs.getFloat("fontScale", 1f);
