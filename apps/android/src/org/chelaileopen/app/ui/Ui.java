@@ -2,10 +2,12 @@ package org.chelaileopen.app.ui;
 
 import android.content.Context;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.util.TypedValue;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
@@ -160,6 +162,39 @@ public final class Ui {
         t.setFocusable(true);
         t.setOnClickListener(click);
         return t;
+    }
+
+    /** 统一的矢量图标视图，调用方按需设置 LayoutParams。 */
+    public static ImageView image(Context c, int resId, int color) {
+        ImageView v = new ImageView(c);
+        v.setImageResource(resId);
+        v.setColorFilter(color);
+        v.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        return v;
+    }
+
+    /** 给文字按钮左侧加一个与文字同色的矢量图标。 */
+    public static void setButtonIcon(Context c, TextView t, int resId, int color, int sizeDp) {
+        Drawable d = c.getDrawable(resId);
+        if (d == null) return;
+        d = d.mutate();
+        d.setTint(color);
+        int px = dp(c, sizeDp);
+        d.setBounds(0, 0, px, px);
+        t.setCompoundDrawables(d, null, null, null);
+        t.setCompoundDrawablePadding(dp(c, 6));
+    }
+
+    /** 给文字按钮右侧加一个矢量图标。 */
+    public static void setTrailingIcon(Context c, TextView t, int resId, int color, int sizeDp) {
+        Drawable d = c.getDrawable(resId);
+        if (d == null) return;
+        d = d.mutate();
+        d.setTint(color);
+        int px = dp(c, sizeDp);
+        d.setBounds(0, 0, px, px);
+        t.setCompoundDrawables(null, null, d, null);
+        t.setCompoundDrawablePadding(dp(c, 4));
     }
 
     public static TextView chip(Context c, String label, int bg, int fg) {

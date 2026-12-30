@@ -7,6 +7,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -25,11 +26,12 @@ import java.util.List;
 public class MainActivity extends Activity {
     private FrameLayout content;
     private TextView titleView;
-    private TextView backView;
+    private ImageView backView;
     private LinearLayout nav;
     private final List<Screen> stack = new ArrayList<>();
     private int currentTab = 0;
     private final TextView[] tabViews = new TextView[4];
+    private final ImageView[] tabIcons = new ImageView[4];
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -64,9 +66,10 @@ public class MainActivity extends Activity {
         LinearLayout header = Ui.row(this);
         header.setBackgroundColor(Ui.SURFACE);
         header.setPadding(Ui.dp(this, 8), Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 10));
-        backView = Ui.text(this, "‹", 30, Ui.TEXT, false);
-        backView.setGravity(Gravity.CENTER);
-        backView.setPadding(Ui.dp(this, 8), 0, Ui.dp(this, 8), Ui.dp(this, 2));
+        backView = Ui.image(this, R.drawable.ic_arrow_back, Ui.TEXT);
+        backView.setContentDescription("返回");
+        backView.setClickable(true);
+        Ui.setRipple(backView);
         backView.setOnClickListener(v -> pop());
         header.addView(backView, new LinearLayout.LayoutParams(Ui.dp(this, 40), Ui.dp(this, 40)));
         titleView = Ui.text(this, "", 18, Ui.TEXT, true);
@@ -86,20 +89,27 @@ public class MainActivity extends Activity {
         nav.setBackgroundColor(Ui.SURFACE);
         nav.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 4));
         String[] labels = {"附近", "搜索", "关注", "设置"};
-        String[] icons = {"◎", "⌕", "★", "⚙"};
+        int[] iconRes = {
+                R.drawable.ic_nav_nearby,
+                R.drawable.ic_nav_search,
+                R.drawable.ic_nav_star,
+                R.drawable.ic_nav_settings
+        };
         for (int i = 0; i < labels.length; i++) {
             LinearLayout item = Ui.column(this);
             item.setGravity(Gravity.CENTER);
-            TextView icon = Ui.text(this, icons[i], 18, Ui.MUTED, false);
-            icon.setGravity(Gravity.CENTER);
+            ImageView icon = Ui.image(this, iconRes[i], Ui.MUTED);
+            icon.setContentDescription(labels[i]);
             TextView label = Ui.text(this, labels[i], 11, Ui.MUTED, false);
             label.setGravity(Gravity.CENTER);
-            item.addView(icon);
-            item.addView(label);
+            item.addView(icon, new LinearLayout.LayoutParams(Ui.dp(this, 24), Ui.dp(this, 24)));
+            LinearLayout.LayoutParams labelLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            labelLp.topMargin = Ui.dp(this, 2);
+            item.addView(label, labelLp);
             final int index = i;
             item.setOnClickListener(v -> switchTab(index));
             tabViews[i] = label;
-            item.setTag(icon);
+            tabIcons[i] = icon;
             nav.addView(item, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         }
         root.addView(nav, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -156,7 +166,7 @@ public class MainActivity extends Activity {
         for (int i = 0; i < 4; i++) {
             boolean active = i == currentTab && stack.size() == 1;
             tabViews[i].setTextColor(active ? Ui.ACCENT : Ui.MUTED);
-            ((TextView) nav.getChildAt(i).getTag()).setTextColor(active ? Ui.ACCENT : Ui.MUTED);
+            tabIcons[i].setColorFilter(active ? Ui.ACCENT : Ui.MUTED);
         }
         top.onResume();
     }

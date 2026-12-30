@@ -136,10 +136,10 @@ public class SettingsScreen extends Screen {
         PackageInfo installed = UpdateProvider.installed(app);
         TextView body = Ui.text(host, "车来了 Open " + installed.versionName + "\n"
                 + "一个开源的公交到站客户端，复刻自车来了 Android 版 7.6.8 的公开 H5 接口。\n\n"
-                + "· 数据来源：web.chelaile.net.cn 的公开接口，版权归原公司所有\n"
-                + "· 本项目仅用于学习与研究，不与官方关联，请勿商用\n"
-                + "· 代码以 MIT 协议开源\n"
-                + "· 无广告、无统计、无账号", 12, Ui.MUTED, false);
+                + "数据来源：web.chelaile.net.cn 的公开接口，版权归原公司所有\n"
+                + "本项目仅用于学习与研究，不与官方关联，请勿商用\n"
+                + "代码以 MIT 协议开源\n"
+                + "无广告、无统计、无账号", 12, Ui.MUTED, false);
         LinearLayout.LayoutParams blp = Ui.matchWrap();
         blp.topMargin = Ui.dp(host, 6);
         about.addView(body, blp);
@@ -152,8 +152,8 @@ public class SettingsScreen extends Screen {
         about.addView(updateButton, ulp);
         root.addView(about);
 
-        TextView version = Ui.text(host, "version " + installed.versionName + " · build "
-                + UpdateProvider.versionCode(installed), 11, Ui.FAINT, false);
+        TextView version = Ui.text(host, "version " + installed.versionName + "（build "
+                + UpdateProvider.versionCode(installed) + "）", 11, Ui.FAINT, false);
         version.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams vlp = Ui.matchWrap();
         vlp.topMargin = Ui.dp(host, 16);
@@ -375,7 +375,7 @@ public class SettingsScreen extends Screen {
     }
 
     private String appearanceText() {
-        return (app.lightMode() ? "亮色" : "深色") + " · " + fontLabel();
+        return (app.lightMode() ? "亮色" : "深色") + "，" + fontLabel();
     }
 
     private String fontLabel() {
