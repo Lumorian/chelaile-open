@@ -348,6 +348,7 @@ public class LineScreen extends Screen {
                         etaView.setText("没有取到线路数据");
                         etaSubView.setText("可能线路已调整，返回重新搜索试试");
                         updatedView.setText("更新于 " + Format.nowClock());
+                        maybeLoadSummary();
                         String msg = "没有取到线路数据，可能线路已调整";
                         lastLoadFailed = true;
                         if (!msg.equals(lastAnnounced)) {
