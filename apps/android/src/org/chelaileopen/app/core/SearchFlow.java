@@ -13,26 +13,32 @@ public final class SearchFlow {
         public final double lng;
         public final String sId;
         public final String cityId;
+        public final boolean station;
 
         public Target(String name, double lat, double lng, String sId, String cityId) {
+            this(name, lat, lng, sId, cityId, sId != null && !sId.isEmpty());
+        }
+
+        Target(String name, double lat, double lng, String sId, String cityId, boolean station) {
             this.name = name == null ? "" : name;
             this.lat = lat;
             this.lng = lng;
             this.sId = sId == null ? "" : sId;
             this.cityId = CityBinding.or(cityId, "");
+            this.station = station;
         }
 
         public boolean isStation() {
-            return !sId.isEmpty();
+            return station;
         }
     }
 
     public static Target forStation(String name, double lat, double lng, String sId, String boundCity, String fallbackCity) {
-        return new Target(name, lat, lng, sId, CityBinding.or(boundCity, fallbackCity));
+        return new Target(name, lat, lng, sId, CityBinding.or(boundCity, fallbackCity), true);
     }
 
     public static Target forPlace(String name, double lat, double lng, String boundCity, String fallbackCity) {
-        return new Target(name, lat, lng, "", CityBinding.or(boundCity, fallbackCity));
+        return new Target(name, lat, lng, "", CityBinding.or(boundCity, fallbackCity), false);
     }
 
     public static boolean opensStationOnTap(Target target) {
@@ -54,24 +60,29 @@ public final class SearchFlow {
     }
 
     public static final class Requests {
-        private int seq;
-        private boolean visible;
+        private volatile int seq;
+        private volatile boolean visible;
 
-        public void onResume() {
+        public synchronized void onResume() {
             visible = true;
         }
 
-        public void onPause() {
+        public synchronized void onPause() {
             visible = false;
             seq++;
         }
 
-        public int next() {
+        public synchronized int next() {
             return ++seq;
         }
 
+        /** 后台任务可安全读取，用来在发现请求已被取代时提前停止后续网络请求。 */
+        public boolean current(int request) {
+            return request == seq;
+        }
+
         public boolean accept(int request) {
-            return visible && request == seq;
+            return visible && current(request);
         }
     }
 

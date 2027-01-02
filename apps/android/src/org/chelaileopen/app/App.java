@@ -146,7 +146,9 @@ public class App extends Application {
     public void setCity(String cityId, String cityName) {
         prefs.edit().putString("cityId", cityId).putString("cityName", cityName).apply();
         api.setCity(cityId);
-        lineCache.clear();
+        synchronized (this) {
+            lineCache.clear();
+        }
     }
 
     public void setGeo(double lat, double lng) {
@@ -188,7 +190,7 @@ public class App extends Application {
     }
 
     /** 最近一次拉到的站台线路集合缓存；站台方向不常变，避免每次刷新都请求站点详情。 */
-    public Set<String> cachedPlatformLines(String cityId, String physicalStId) {
+    public synchronized Set<String> cachedPlatformLines(String cityId, String physicalStId) {
         String key = cityId + "|" + physicalStId;
         PlatformLinesEntry entry = platformLineCache.get(key);
         if (entry == null) return null;
@@ -199,7 +201,7 @@ public class App extends Application {
         return entry.lineIds;
     }
 
-    public void cachePlatformLines(String cityId, String physicalStId, Set<String> lineIds) {
+    public synchronized void cachePlatformLines(String cityId, String physicalStId, Set<String> lineIds) {
         String key = cityId + "|" + physicalStId;
         if (lineIds == null || lineIds.isEmpty()) {
             // 空结果通常是瞬时失败或无数据，不写入缓存，让后续刷新继续重试。
@@ -234,8 +236,8 @@ public class App extends Application {
         return new File(getCacheDir(), "lines_" + cityId + ".json");
     }
 
-    /** 城市线路表：内存 → 24h 文件缓存 → 网络。 */
-    public List<Models.Line> linesForCity(String cityId) throws Exception {
+    /** 城市线路表：内存 → 24h 文件缓存 → 网络。串行加载，避免并发读写缓存与缓存文件。 */
+    public synchronized List<Models.Line> linesForCity(String cityId) throws Exception {
         List<Models.Line> mem = lineCache.get(cityId);
         if (mem != null) return mem;
         File f = linesFile(cityId);
@@ -253,6 +255,9 @@ public class App extends Application {
             }
         }
         List<Models.Line> list = api.cityLines(cityId);
+        if (list == null) list = new ArrayList<>();
+        // 空结果通常是瞬时失败或无数据，不写入缓存，让后续搜索继续重试。
+        if (list.isEmpty()) return list;
         JSONArray arr = new JSONArray();
         try {
             for (Models.Line l : list) {

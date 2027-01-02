@@ -31,6 +31,8 @@ public class SearchScreen extends Screen {
     private Models.PlaceSearch lastPlaces;
     private String placeCityId;
     private String resultCityId;
+    private String settledHint = "";
+    private String resultsHint = "";
     private final SearchFlow.Requests requests = new SearchFlow.Requests();
     private final Map<String, String> physicalStIdCache = new HashMap<>();
 
@@ -84,7 +86,9 @@ public class SearchScreen extends Screen {
         bar.addView(btn, blp);
         root.addView(bar);
 
-        hint = Ui.text(host, "在 " + app.cityName() + " 搜索线路；切换到「地点」可按地名找公交站", 12, Ui.MUTED, false);
+        final String initialHint = "在 " + app.cityName() + " 搜索线路；切换到「地点」可按地名找公交站";
+        hint = Ui.text(host, initialHint, 12, Ui.MUTED, false);
+        settledHint = initialHint;
         LinearLayout.LayoutParams hlp = Ui.matchWrap();
         hlp.topMargin = Ui.dp(host, 10);
         root.addView(hint, hlp);
@@ -110,15 +114,14 @@ public class SearchScreen extends Screen {
         if (input != null) {
             input.setHint(place ? "地点/地标/公交站，如 天安门、韶关东站" : "线路号，如 38、101");
         }
-        if (hint != null) {
-            hint.setText(place
-                    ? "搜索地点或公交站；点公交站查看经过本站的全部线路，点地点可按当前位置推荐直达路线"
-                    : "在 " + app.cityName() + " 的线路表里搜索，离线也能用（首次需联网下载线路表）");
-        }
+        showHint(place
+                ? "搜索地点或公交站；点公交站查看经过本站的全部线路，点地点可按当前位置推荐直达路线"
+                : "在 " + app.cityName() + " 的线路表里搜索，离线也能用（首次需联网下载线路表）");
         if (results != null) results.removeAllViews();
         lastPlaces = null;
         placeCityId = null;
         resultCityId = null;
+        resultsHint = "";
         requests.next();
     }
 
@@ -137,7 +140,7 @@ public class SearchScreen extends Screen {
             return;
         }
         final int request = requests.next();
-        hint.setText("正在搜索「" + kw + "」…");
+        busyHint("正在搜索「" + kw + "」…");
         if (placeMode) {
             final String cityId = app.cityId();
             app.run(() -> app.api.searchPlaces(kw, cityId), places -> {
@@ -146,16 +149,19 @@ public class SearchScreen extends Screen {
                 placeCityId = cityId;
                 resultCityId = cityId;
                 if (places == null || places.count() == 0) {
-                    hint.setText("没有找到「" + kw + "」相关的地点或公交站");
+                    resultsHint = "没有找到「" + kw + "」相关的地点或公交站";
+                    showHint(resultsHint);
                     results.removeAllViews();
                     return;
                 }
-                hint.setText("找到 " + places.pois.size() + " 个地点、" + places.stations.size()
-                        + " 个公交站、" + places.lines.size() + " 条相关线路");
+                resultsHint = "找到 " + places.pois.size() + " 个地点、" + places.stations.size()
+                        + " 个公交站、" + places.lines.size() + " 条相关线路";
+                showHint(resultsHint);
                 renderPlaces(places);
             }, error -> {
                 if (!requests.accept(request)) return;
-                hint.setText("搜索失败：" + friendly(error));
+                resultsHint = "搜索失败：" + friendly(error);
+                showHint(resultsHint);
             });
             return;
         }
@@ -163,11 +169,13 @@ public class SearchScreen extends Screen {
         app.run(() -> app.searchLines(kw, cityId), lines -> {
             if (!requests.accept(request)) return;
             resultCityId = cityId;
-            hint.setText("在 " + app.cityName() + " 找到 " + lines.size() + " 条线路");
+            resultsHint = "在 " + app.cityName() + " 找到 " + lines.size() + " 条线路";
+            showHint(resultsHint);
             renderLines(lines);
         }, error -> {
             if (!requests.accept(request)) return;
-            hint.setText("搜索失败：" + friendly(error));
+            resultsHint = "搜索失败：" + friendly(error);
+            showHint(resultsHint);
         });
     }
 
@@ -284,6 +292,7 @@ public class SearchScreen extends Screen {
             return;
         }
         final int request = requests.next();
+        restoreHint();
         String cached = physicalStIdCache.get(open.cacheKey);
         if (cached != null && !cached.isEmpty()) {
             if (requests.accept(request)) host.push(new StationScreen(host, cached, open.name, open.cityId));
@@ -307,37 +316,57 @@ public class SearchScreen extends Screen {
     @Override
     public void onResume() {
         requests.onResume();
+        restoreHint();
     }
 
     @Override
     public void onPause() {
         requests.onPause();
+        restoreHint();
+    }
+
+    private void showHint(String text) {
+        settledHint = text == null ? "" : text;
+        if (hint != null) hint.setText(settledHint);
+    }
+
+    private void busyHint(String text) {
+        if (hint != null) hint.setText(text == null ? "" : text);
+    }
+
+    private void restoreHint() {
+        if (hint != null && !settledHint.isEmpty()) hint.setText(settledHint);
     }
 
     private void recommend(SearchFlow.Target target) {
         final int request = requests.next();
-        hint.setText("正在查找从当前位置到「" + target.name + "」的乘车方案…");
+        busyHint("正在查找从当前位置到「" + target.name + "」的乘车方案…");
         final String cityId = CityBinding.or(target.cityId, app.cityId());
         final double olat = app.lat(), olng = app.lng();
         app.run(() -> {
+            if (!requests.current(request)) return new ArrayList<RouteOption>();
             Models.NearLines origin = app.api.nearLines(olat, olng, cityId);
-            return buildOptions(origin, olat, olng, target.lat, target.lng, cityId);
+            if (!requests.current(request)) return new ArrayList<RouteOption>();
+            return buildOptions(origin, olat, olng, target.lat, target.lng, cityId, requests, request);
         }, options -> {
             if (!requests.accept(request)) return;
             renderOptions(target, options);
         }, error -> {
             if (!requests.accept(request)) return;
-            hint.setText("路线推荐失败：" + friendly(error));
+            showHint("路线推荐失败：" + friendly(error));
         });
     }
 
     private List<RouteOption> buildOptions(Models.NearLines origin,
-                                           double olat, double olng, double dlat, double dlng, String cityId) {
+                                           double olat, double olng, double dlat, double dlng, String cityId,
+                                           SearchFlow.Requests requests, int request) {
         Map<String, RouteOption> best = new HashMap<>();
         Map<String, Boolean> seen = new HashMap<>();
-        if (origin == null) return new ArrayList<>();
+        if (origin == null || !requests.current(request)) return new ArrayList<>();
         for (Models.NearGroup og : origin.groups) {
+            if (!requests.current(request)) return new ArrayList<>();
             for (Models.NearLine ol : og.lines) {
+                if (!requests.current(request)) return new ArrayList<>();
                 if (ol.line == null || ol.line.lineId.isEmpty() || seen.containsKey(ol.line.lineId)) continue;
                 seen.put(ol.line.lineId, Boolean.TRUE);
                 Models.Route route;
@@ -395,11 +424,15 @@ public class SearchScreen extends Screen {
 
     private void renderOptions(SearchFlow.Target target, List<RouteOption> options) {
         results.removeAllViews();
-        hint.setText(options == null || options.isEmpty()
+        showHint(options == null || options.isEmpty()
                 ? "没有找到从当前位置到「" + target.name + "」的直达方案"
                 : "找到 " + options.size() + " 条从当前位置到「" + target.name + "」的直达方案");
         Ui.IconButton back = Ui.iconButton(host, R.drawable.ic_arrow_back, "返回搜索结果",
-                Ui.SURFACE2, Ui.ACCENT, 18, v -> { requests.next(); renderPlaces(lastPlaces); });
+                Ui.SURFACE2, Ui.ACCENT, 18, v -> {
+                    requests.next();
+                    showHint(resultsHint.isEmpty() ? "返回搜索结果" : resultsHint);
+                    renderPlaces(lastPlaces);
+                });
         results.addView(back, Ui.matchWrap());
         if (SearchFlow.showsViewAllLines(target, options)) {
             TextView stationBtn = Ui.button(host, "查看「" + target.name + "」经过的全部线路", Ui.ACCENT_DIM, Ui.ACCENT,

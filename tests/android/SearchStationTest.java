@@ -97,6 +97,14 @@ public final class SearchStationTest {
                 "公交站有线路选项时应显示查看全部线路");
         check(SearchFlow.showsRouteLink(stationTarget), "公交站应显示线路入口");
 
+        SearchFlow.Target noSidStation = SearchFlow.forStation("无编号站", 24.8, 113.5, "", "241", "999");
+        check(noSidStation.isStation(), "缺少 sId 的公交站仍应识别为公交站");
+        check(SearchFlow.opensStationOnTap(noSidStation), "缺少 sId 的公交站点击仍走站点详情入口");
+        check(SearchFlow.showsViewAllLines(noSidStation, Collections.emptyList()),
+                "缺少 sId 的公交站仍显示查看全部线路");
+        check(SearchFlow.showsRouteLink(noSidStation), "缺少 sId 的公交站仍显示线路入口");
+        check(!SearchFlow.stationOpen(noSidStation, "999").valid(), "缺少 sId 的站点打开参数应无效");
+
         SearchFlow.Target placeTarget = SearchFlow.forPlace("中山公园", 24.7, 113.4, "241", "999");
         check("中山公园".equals(placeTarget.name), "forPlace 应保留地名");
         check("".equals(placeTarget.sId), "地名目标没有 sId");
@@ -154,17 +162,23 @@ public final class SearchStationTest {
         check(nullName.valid(), "null 站名不应影响 stationOpen 有效性");
 
         SearchFlow.Requests requests = new SearchFlow.Requests();
-        check(!requests.accept(requests.next()), "onResume 前的 token 不应被接受");
+        int preResume = requests.next();
+        check(!requests.accept(preResume), "onResume 前的 token 不应被接受");
+        check(requests.current(preResume), "后台取消检查只判断请求是否被取代，不依赖可见性");
         requests.onResume();
         int token1 = requests.next();
         check(requests.accept(token1), "onResume 后 next() 的 token 应被接受");
         int token2 = requests.next();
         check(!requests.accept(token1), "新的 next() 应使旧 token 失效（最后者生效）");
+        check(!requests.current(token1), "后台取消检查应判定被取代的旧请求已过期");
+        check(requests.current(token2), "后台取消检查应保留最新请求");
         check(requests.accept(token2), "最新 token 应被接受");
         requests.onPause();
         check(!requests.accept(token2), "onPause 后当前 token 应失效");
+        check(!requests.current(token2), "onPause 后后台取消检查也应判定旧请求已过期");
         requests.onResume();
         check(!requests.accept(token2), "仅 onResume 不应复活旧 token");
+        check(!requests.current(token2), "仅 onResume 不应复活旧请求的取消检查");
         int token3 = requests.next();
         check(requests.accept(token3), "resume 后新的 next() 应被接受");
 
