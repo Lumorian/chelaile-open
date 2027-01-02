@@ -212,10 +212,9 @@ public class LineScreen extends Screen {
     }
 
     private void setDirectionA11y(TextView view, String start, String end) {
-        String s = start == null ? "" : start;
-        String e = end == null ? "" : end;
-        if (s.isEmpty() && e.isEmpty()) view.setContentDescription(null);
-        else view.setContentDescription("从 " + s + " 开往 " + e);
+        String s = start == null || start.isEmpty() ? "起点" : start;
+        String e = end == null || end.isEmpty() ? "终点" : end;
+        view.setContentDescription("从 " + s + " 开往 " + e);
     }
 
     private void renderMetaChips(Models.Line l, Models.Detail d) {
