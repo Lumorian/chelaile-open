@@ -46,6 +46,7 @@ public class App extends Application {
     public Api api;
     public Handler main;
     public ExecutorService io;
+    public ExecutorService routeIo;
     public HistoryStore history;
 
     /** 附近线路显示方式：0=默认分开显示，1=只显示一个方向，2=合并同一线路上下行。 */
@@ -58,6 +59,7 @@ public class App extends Application {
 
     private final Object cacheLock = new Object();
     private final Map<String, List<Models.Line>> lineCache = new HashMap<>();
+    private long lineCacheEpoch;
     private final Map<String, LineLoad> lineLoads = new HashMap<>();
     private final Map<String, PlatformLinesEntry> platformLineCache =
             new LinkedHashMap<String, PlatformLinesEntry>(16, 0.75f, true) {
@@ -116,6 +118,9 @@ public class App extends Application {
         prefs = getSharedPreferences("chelaile", MODE_PRIVATE);
         main = new Handler(Looper.getMainLooper());
         io = Executors.newFixedThreadPool(3);
+        // 路线推荐会逐条线路请求站序，且会被后续点击取代；独立线程池避免占满 io 后
+        // 把站点详情、搜索等短请求排到慢请求后面。
+        routeIo = Executors.newCachedThreadPool();
         history = new HistoryStore(this);
 
         String userId = prefs.getString("userId", null);
@@ -183,6 +188,7 @@ public class App extends Application {
         api.setCity(cityId);
         synchronized (cacheLock) {
             lineCache.clear();
+            lineCacheEpoch++;
         }
     }
 
@@ -253,7 +259,16 @@ public class App extends Application {
 
     /** 统一的后台任务入口：结果回主线程。 */
     public <T> void run(Callable<T> task, Done<T> done, Fail fail) {
-        io.execute(() -> {
+        execute(io, task, done, fail);
+    }
+
+    /** 路线推荐的专用入口：不与 io 共享线程，连续点击时最新请求也能立即开始。 */
+    public <T> void runRoute(Callable<T> task, Done<T> done, Fail fail) {
+        execute(routeIo, task, done, fail);
+    }
+
+    private <T> void execute(ExecutorService pool, Callable<T> task, Done<T> done, Fail fail) {
+        pool.execute(() -> {
             try {
                 T value = task.call();
                 if (done != null) main.post(() -> done.ok(value));
@@ -278,6 +293,7 @@ public class App extends Application {
     /** 城市线路表：内存 → 24h 文件缓存 → 网络。同城并发请求复用同一个在途加载，网络期间不持有缓存锁。 */
     public List<Models.Line> linesForCity(String cityId) throws Exception {
         LineLoad load;
+        long loadEpoch = 0;
         boolean owner = false;
         synchronized (cacheLock) {
             List<Models.Line> mem = lineCache.get(cityId);
@@ -300,10 +316,12 @@ public class App extends Application {
                 }
                 load = new LineLoad();
                 lineLoads.put(cityId, load);
+                loadEpoch = lineCacheEpoch;
                 owner = true;
             }
         }
         if (!owner) return load.await();
+        boolean completed = false;
         try {
             List<Models.Line> list = api.cityLines(cityId);
             if (list == null) list = new ArrayList<>();
@@ -329,15 +347,24 @@ public class App extends Application {
                 } catch (Exception ignored) {
                 }
                 synchronized (cacheLock) {
-                    lineCache.put(cityId, list);
+                    // setCity() 期间清空缓存后，旧的在途下载不能在结束时把缓存又填回去。
+                    if (lineCacheEpoch == loadEpoch) lineCache.put(cityId, list);
                 }
             }
             load.complete(list, null);
+            completed = true;
             return list;
         } catch (Exception e) {
             load.complete(null, e);
+            completed = true;
+            throw e;
+        } catch (Error e) {
+            // 释放等待同一城市的线程，避免它们永久挂在 await() 上。
+            load.complete(null, new Exception(e));
+            completed = true;
             throw e;
         } finally {
+            if (!completed) load.complete(null, new Exception("线路加载异常中止"));
             synchronized (cacheLock) {
                 if (lineLoads.get(cityId) == load) lineLoads.remove(cityId);
             }

@@ -366,7 +366,7 @@ public class SearchScreen extends Screen {
         busyHint("正在查找从当前位置到「" + target.name + "」的乘车方案…");
         final String cityId = CityBinding.or(target.cityId, app.cityId());
         final double olat = app.lat(), olng = app.lng();
-        app.run(() -> {
+        app.runRoute(() -> {
             if (!requests.current(request)) return new ArrayList<RouteOption>();
             Models.NearLines origin = app.api.nearLines(olat, olng, cityId);
             if (!requests.current(request)) return new ArrayList<RouteOption>();
