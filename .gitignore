@@ -15,8 +15,10 @@ tools/
 *.dex
 *.jar
 
-# 本地环境
+# 本地环境与智能体/宣传资料
 .env
+/.pi/
+/promo/
 .env.*
 !.env.example
 .DS_Store
@@ -29,3 +31,6 @@ coverage/
 # Android 构建产物与本地签名
 apps/android/build/
 apps/android/keystore/
+
+# 服务端本地数据（提醒、VAPID 私钥、签名密钥）
+/data/

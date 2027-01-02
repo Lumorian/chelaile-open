@@ -14,6 +14,15 @@ export const H5_PARAMS = {
   sign: "1"
 } as const;
 
+/** 官方 App 明文接口（timeTable / 非加密）参数。 */
+export const APP_PARAMS = {
+  s: "android",
+  v: "7.6.8",
+  vc: "436",
+  src: "android",
+  sign: "1"
+} as const;
+
 /** cryptoSign 的固定盐值。 */
 export const SIGN_SALT = "qwihrnbtmj";
 

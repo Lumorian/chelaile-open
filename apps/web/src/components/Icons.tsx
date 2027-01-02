@@ -73,3 +73,13 @@ export function BackIcon({ size = 20 }: IconProps) {
     </svg>
   );
 }
+
+/** 铃铛（提醒） */
+export function BellIcon({ size = 20 }: IconProps) {
+  return (
+    <svg {...base(size)}>
+      <path d="M18 15.5H6c1.3-1.2 2-2.8 2-5.1a4 4 0 0 1 8 0c0 2.3.7 3.9 2 5.1z" />
+      <path d="M10 18.5a2.1 2.1 0 0 0 4 0" />
+    </svg>
+  );
+}

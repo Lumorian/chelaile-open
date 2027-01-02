@@ -8,11 +8,24 @@ export interface RequestOptions {
   signal?: AbortSignal;
 }
 
+function httpSummary(status: number, url: string): string {
+  try {
+    return "HTTP " + status + " " + new URL(url, "https://upstream.invalid").pathname;
+  } catch {
+    return "HTTP " + status;
+  }
+}
+
 export class HttpError extends Error {
   readonly status: number;
   readonly url: string;
+  /** URL 中可能带定位和用户标识，异常日志只能使用路径与状态码。 */
+  get summary(): string {
+    return httpSummary(this.status, this.url);
+  }
+
   constructor(status: number, url: string, message?: string) {
-    super(message ?? ("HTTP " + status + " " + url));
+    super(message ?? httpSummary(status, url));
     this.name = "HttpError";
     this.status = status;
     this.url = url;

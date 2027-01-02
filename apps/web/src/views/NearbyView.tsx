@@ -5,7 +5,7 @@ import { LineRow } from "../components/LineRow.tsx";
 import { formatDistance, type NearLinesData, type NearStationsData } from "../../../../packages/protocol/src/index.ts";
 
 export function NearbyView() {
-  const { city, geo, navigate, refreshTick, locating, locate, showToast } = useStore();
+  const { city, citiesLoading, citiesError, retryCities, geo, navigate, refreshTick, locating, locate, showToast } = useStore();
   const [lines, setLines] = useState<NearLinesData | null>(null);
   const [stations, setStations] = useState<NearStationsData | null>(null);
   const [mode, setMode] = useState<"lines" | "stops">("lines");
@@ -14,7 +14,10 @@ export function NearbyView() {
   const [tick, setTick] = useState(0);
 
   useEffect(() => {
-    if (!city) return;
+    if (!city) {
+      setLoading(false);
+      return;
+    }
     let alive = true;
     setLoading(true);
     Promise.all([api.nearbyLines(city.cityId, geo.lat, geo.lng), api.nearbyStations(city.cityId, geo.lat, geo.lng)])
@@ -67,6 +70,35 @@ export function NearbyView() {
         </button>
       </div>
 
+      {!city && citiesError ? (
+        <div className="card">
+          <div className="empty">
+            <div className="big">⚠️</div>
+            城市列表加载失败：{citiesError}
+            <div style={{ marginTop: 12 }}>
+              <button className="chip" onClick={retryCities}>重试</button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {!city && !citiesError && citiesLoading ? (
+        <>
+          <div className="skeleton" />
+          <div className="skeleton" />
+        </>
+      ) : null}
+
+      {!city && !citiesError && !citiesLoading ? (
+        <div className="card">
+          <div className="empty">
+            <div className="big">🏙️</div>
+            请先在右上角选择城市
+          </div>
+        </div>
+      ) : null}
+
+      {city ? (
       <div className="chip-row">
         <button className={"chip " + (mode === "lines" ? "active" : "")} onClick={() => setMode("lines")}>
           附近线路 {mode === "lines" ? "·" + groups.reduce((n, g) => n + g.lines.length, 0) : ""}
@@ -75,8 +107,9 @@ export function NearbyView() {
           附近站点 {mode === "stops" ? "·" + stops.length : ""}
         </button>
       </div>
+      ) : null}
 
-      {error ? (
+      {city && error ? (
         <div className="card">
           <div className="empty">
             <div className="big">⚠️</div>
@@ -145,7 +178,7 @@ export function NearbyView() {
             </div>
           ))}
 
-      {!loading && !error && groups.length === 0 && mode === "lines" ? (
+      {city && !loading && !error && groups.length === 0 && mode === "lines" ? (
         <div className="card">
           <div className="empty">
             <div className="big">🚏</div>
