@@ -2,10 +2,12 @@ package org.chelaileopen.app.ui;
 
 import android.content.Context;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.util.TypedValue;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
@@ -160,6 +162,75 @@ public final class Ui {
         t.setFocusable(true);
         t.setOnClickListener(click);
         return t;
+    }
+
+    /** 统一的矢量图标视图，调用方按需设置 LayoutParams。 */
+    public static ImageView image(Context c, int resId, int color) {
+        ImageView v = new ImageView(c);
+        v.setImageResource(resId);
+        v.setColorFilter(color);
+        v.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        return v;
+    }
+
+    /** 图标和文字作为一个整体居中的按钮，避免 compound drawable 在宽按钮里贴左。 */
+    public static class IconButton extends LinearLayout {
+        private final ImageView icon;
+        private final TextView label;
+
+        public IconButton(Context c, int resId, String text, int bg, int fg, int iconDp, View.OnClickListener click) {
+            super(c);
+            setOrientation(HORIZONTAL);
+            setGravity(android.view.Gravity.CENTER);
+            setBackground(round(bg, dp(c, 10)));
+            int ph = dp(c, 12), pv = dp(c, 10);
+            setPadding(ph, pv, ph, pv);
+            setClickable(true);
+            setFocusable(true);
+            setOnClickListener(click);
+            icon = image(c, resId, fg);
+            int px = dp(c, iconDp);
+            addView(icon, new LinearLayout.LayoutParams(px, px));
+            label = text(c, text, 14, fg, true);
+            label.setGravity(android.view.Gravity.CENTER);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.leftMargin = dp(c, 6);
+            addView(label, lp);
+            setContentDescription(text);
+        }
+
+        public void setLabel(CharSequence text) {
+            label.setText(text);
+            setContentDescription(text);
+        }
+
+        public void setIconTint(int resId, int color) {
+            icon.setImageResource(resId);
+            icon.setColorFilter(color);
+            label.setTextColor(color);
+        }
+
+        public void setTextColor(int color) {
+            label.setTextColor(color);
+        }
+    }
+
+    public static IconButton iconButton(Context c, int resId, String label, int bg, int fg, int iconDp,
+                                        View.OnClickListener click) {
+        return new IconButton(c, resId, label, bg, fg, iconDp, click);
+    }
+
+    /** 给文字按钮右侧加一个矢量图标。 */
+    public static void setTrailingIcon(Context c, TextView t, int resId, int color, int sizeDp) {
+        Drawable d = c.getDrawable(resId);
+        if (d == null) return;
+        d = d.mutate();
+        d.setTint(color);
+        int px = dp(c, sizeDp);
+        d.setBounds(0, 0, px, px);
+        t.setCompoundDrawables(null, null, d, null);
+        t.setCompoundDrawablePadding(dp(c, 4));
     }
 
     public static TextView chip(Context c, String label, int bg, int fg) {

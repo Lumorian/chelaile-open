@@ -9,6 +9,7 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 
 import org.chelaileopen.app.MainActivity;
+import org.chelaileopen.app.R;
 import org.chelaileopen.app.core.Geo;
 import org.chelaileopen.app.core.Models;
 
@@ -64,7 +65,7 @@ public class SearchScreen extends Screen {
         LinearLayout bar = Ui.row(host);
         bar.setPadding(0, Ui.dp(host, 10), 0, 0);
         input = new EditText(host);
-        input.setHint("线路号，如 38、101（马坝⇔梅村）");
+        input.setHint("线路号，如 38、101");
         input.setHintTextColor(Ui.FAINT);
         input.setTextColor(Ui.TEXT);
         input.setTextSize(Ui.sp(host, 15));
@@ -107,7 +108,7 @@ public class SearchScreen extends Screen {
         placeMode = place;
         updateModeStyles();
         if (input != null) {
-            input.setHint(place ? "地点/地标/公交站，如 天安门、韶关东站" : "线路号，如 38、101（马坝⇔梅村）");
+            input.setHint(place ? "地点/地标/公交站，如 天安门、韶关东站" : "线路号，如 38、101");
         }
         if (hint != null) {
             hint.setText(place
@@ -147,8 +148,8 @@ public class SearchScreen extends Screen {
                     results.removeAllViews();
                     return;
                 }
-                hint.setText("找到 " + places.pois.size() + " 个地点 · " + places.stations.size()
-                        + " 个公交站 · " + places.lines.size() + " 条相关线路");
+                hint.setText("找到 " + places.pois.size() + " 个地点、" + places.stations.size()
+                        + " 个公交站、" + places.lines.size() + " 条相关线路");
                 renderPlaces(places);
             }, error -> {
                 searching = false;
@@ -183,7 +184,7 @@ public class SearchScreen extends Screen {
                 double[] wgs = poiWgs(poi, places.gpsType);
                 int dist = Geo.distance(app.lat(), app.lng(), wgs[0], wgs[1]);
                 String sub = poi.address.isEmpty() ? poi.sn : poi.address;
-                if (!poi.sn1Tag.isEmpty()) sub = poi.sn1Tag + " · " + sub;
+                if (!poi.sn1Tag.isEmpty()) sub = sub.isEmpty() ? poi.sn1Tag : poi.sn1Tag + "，" + sub;
                 renderPlaceCard(poi.title(), sub, dist, "地点", wgs[0], wgs[1], poi.title(), null);
             }
         }
@@ -194,7 +195,7 @@ public class SearchScreen extends Screen {
                 double[] sw = gpsToWgs(st.lat, st.lng, st.gpsType);
                 int dist = Geo.distance(app.lat(), app.lng(), sw[0], sw[1]);
                 String sub = st.stopNum > 0
-                        ? st.stopNum + " 条线路经过 · 点击查看"
+                        ? st.stopNum + " 条线路经过，点击查看"
                         : "点击查看经过本站的线路";
                 renderPlaceCard(st.sn, sub, dist, "公交站", sw[0], sw[1], st.sn, st);
             }
@@ -223,7 +224,8 @@ public class SearchScreen extends Screen {
         top.addView(Ui.text(host, title, 16, Ui.TEXT, true), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         if (distance >= 0) top.addView(Ui.chip(host, Geo.formatDistance(distance), Ui.SURFACE2, Ui.MUTED));
         card.addView(top);
-        TextView sub = Ui.text(host, kind + " · " + subtitle, 12, Ui.MUTED, false);
+        String subText = subtitle == null || subtitle.isEmpty() ? kind : kind + "：" + subtitle;
+        TextView sub = Ui.text(host, subText, 12, Ui.MUTED, false);
         LinearLayout.LayoutParams lp = Ui.matchWrap();
         lp.topMargin = Ui.dp(host, 4);
         card.addView(sub, lp);
@@ -254,7 +256,7 @@ public class SearchScreen extends Screen {
         }
         card.addView(row);
         String dir = (line.startSn == null ? "" : line.startSn) + "  →  " + (line.endSn == null ? "" : line.endSn);
-        if (extra != null && !extra.isEmpty()) dir = extra + " · " + dir;
+        if (extra != null && !extra.isEmpty()) dir = extra + "：" + dir;
         TextView d = Ui.text(host, dir, 12, Ui.MUTED, false);
         LinearLayout.LayoutParams lp = Ui.matchWrap();
         lp.topMargin = Ui.dp(host, 4);
@@ -407,7 +409,8 @@ public class SearchScreen extends Screen {
         hint.setText(options == null || options.isEmpty()
                 ? "没有找到从当前位置到「" + target.name + "」的直达方案"
                 : "找到 " + options.size() + " 条从当前位置到「" + target.name + "」的直达方案");
-        TextView back = Ui.button(host, "← 返回搜索结果", Ui.SURFACE2, Ui.ACCENT, v -> renderPlaces(lastPlaces));
+        Ui.IconButton back = Ui.iconButton(host, R.drawable.ic_arrow_back, "返回搜索结果",
+                Ui.SURFACE2, Ui.ACCENT, 18, v -> renderPlaces(lastPlaces));
         results.addView(back, Ui.matchWrap());
         if (target.isStation()) {
             TextView stationBtn = Ui.button(host, "查看「" + target.name + "」经过的全部线路", Ui.ACCENT_DIM, Ui.ACCENT,
@@ -438,13 +441,14 @@ public class SearchScreen extends Screen {
             top.addView(Ui.text(host, LineScreen.displayName(o.line), 17, Ui.TEXT, true), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             top.addView(Ui.chip(host, "直达", Ui.ACCENT_DIM, Ui.ACCENT));
             card.addView(top);
-            TextView route = Ui.text(host, "步行 " + Geo.formatDistance(o.walkBoard) + " → " + o.boardName + " 上车\n"
-                    + "乘 " + (o.alightOrder - o.boardOrder) + " 站 → " + o.alightName + " 下车\n"
+            TextView route = Ui.text(host, "步行 " + Geo.formatDistance(o.walkBoard) + " 到 " + o.boardName + " 上车\n"
+                    + "乘 " + (o.alightOrder - o.boardOrder) + " 站到 " + o.alightName + " 下车\n"
                     + "步行 " + Geo.formatDistance(o.walkAlight) + " 到达 " + target.name, 12, Ui.MUTED, false);
             LinearLayout.LayoutParams lp = Ui.matchWrap();
             lp.topMargin = Ui.dp(host, 5);
             card.addView(route, lp);
-            TextView open = Ui.text(host, "点击查看实时到站 →", 11, Ui.ACCENT, true);
+            TextView open = Ui.text(host, "查看实时到站", 11, Ui.ACCENT, true);
+            Ui.setTrailingIcon(host, open, R.drawable.ic_chevron_right, Ui.ACCENT, 14);
             LinearLayout.LayoutParams olp = Ui.matchWrap();
             olp.topMargin = Ui.dp(host, 6);
             card.addView(open, olp);
@@ -452,7 +456,7 @@ public class SearchScreen extends Screen {
             clp.bottomMargin = Ui.dp(host, 10);
             results.addView(card, clp);
         }
-        TextView note = Ui.text(host, "推荐按步行距离和乘坐站数排序，仅供参考 · 实时到站以线路页为准", 11, Ui.FAINT, false);
+        TextView note = Ui.text(host, "推荐按步行距离和乘坐站数排序，仅供参考；实时到站以线路页为准", 11, Ui.FAINT, false);
         results.addView(note, Ui.matchWrap());
     }
 

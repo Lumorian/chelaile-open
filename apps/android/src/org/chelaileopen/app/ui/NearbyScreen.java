@@ -57,7 +57,7 @@ public class NearbyScreen extends Screen {
 
         // 城市 + 定位
         LinearLayout bar = Ui.row(host);
-        cityView = Ui.text(host, app.cityName() + " · 附近", 20, Ui.TEXT, true);
+        cityView = Ui.text(host, app.cityName() + " 附近", 20, Ui.TEXT, true);
         bar.addView(cityView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         TextView locate = Ui.button(host, "定位", Ui.SURFACE2, Ui.ACCENT, v -> doLocate());
         bar.addView(locate);
@@ -72,7 +72,7 @@ public class NearbyScreen extends Screen {
         list = Ui.column(host);
         root.addView(list);
 
-        TextView footer = Ui.text(host, "数据来源：车来了公开 H5 接口 · 本应用为开源学习项目，与官方无关", 11, Ui.FAINT, false);
+        TextView footer = Ui.text(host, "数据来源：车来了公开 H5 接口。本应用为开源学习项目，与官方无关", 11, Ui.FAINT, false);
         footer.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams fLp = Ui.matchWrap();
         fLp.topMargin = Ui.dp(host, 18);
@@ -114,7 +114,7 @@ public class NearbyScreen extends Screen {
                 if (manual) {
                     toast(message);
                 } else {
-                    updatedView.setText("自动定位未成功：" + message + " · 可在设置中手动选择城市");
+                    updatedView.setText("自动定位未成功：" + message + "，可在设置中手动选择城市");
                     updatedView.setTextColor(Ui.MUTED);
                     load(false);
                 }
@@ -140,7 +140,7 @@ public class NearbyScreen extends Screen {
             if (city != null) {
                 boolean changed = !city.cityId.equals(app.cityId());
                 app.setCity(city.cityId, city.cityName);
-                cityView.setText(city.cityName + " · 附近");
+                cityView.setText(city.cityName + " 附近");
                 if (changed || manual) toast("定位到 " + city.cityName);
             } else if (manual) {
                 toast("没有匹配到城市，请手动选择");
@@ -224,13 +224,13 @@ public class NearbyScreen extends Screen {
                 nearestGeoKey = loaded.geoKey;
             }
             currentNear = loaded.near;
-            cityView.setText(app.cityName() + " · 附近");
-            updatedView.setText("更新于 " + Format.nowClock() + " · 每 " + app.refreshSeconds() + " 秒自动刷新");
+            cityView.setText(app.cityName() + " 附近");
+            updatedView.setText("更新于 " + Format.nowClock());
             render(currentNear);
         }, error -> {
             loading = false;
             if (!visible) return;
-            updatedView.setText("加载失败：" + friendly(error) + " · 点按重试");
+            updatedView.setText("加载失败：" + friendly(error) + "，点按重试");
             updatedView.setTextColor(Ui.RED);
             updatedView.setOnClickListener(v -> {
                 updatedView.setTextColor(Ui.MUTED);

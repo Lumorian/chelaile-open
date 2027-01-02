@@ -61,7 +61,7 @@ public final class Format {
         return best;
     }
 
-    /** 把一条 stnState 变成 "3 站 · 6 分钟" 这样的文案；无实时数据时返回空串。 */
+    /** 把一条 stnState 变成 "3 站，6 分钟" 这样的文案；无实时数据时返回空串。 */
     public static String stateText(Models.StnState s) {
         if (s == null) return "";
         String stops = s.stops > 0 ? s.stops + " 站" : "";
@@ -76,7 +76,7 @@ public final class Format {
             int m = (int) ((left + 59) / 60);
             minutes = m <= 0 ? "即将到站" : m + " 分钟";
         }
-        if (!stops.isEmpty() && !minutes.isEmpty()) return stops + " · " + minutes;
+        if (!stops.isEmpty() && !minutes.isEmpty()) return stops + "，" + minutes;
         if (!stops.isEmpty()) return stops;
         return minutes;
     }

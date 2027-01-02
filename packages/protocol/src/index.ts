@@ -3,6 +3,7 @@ export * from "./config.ts";
 export * from "./cities.ts";
 export * from "./envelope.ts";
 export * from "./models.ts";
+export * from "./reminder.ts";
 export { aesEcbDecrypt } from "./aes.ts";
 export { md5Hex } from "./md5.ts";
 export { ChelaileClient, ApiError, cryptoSign, base64ToBytes } from "./client.ts";

@@ -79,7 +79,7 @@ public class StationScreen extends Screen {
             subtitle.setText("这里没有线路数据");
             return;
         }
-        subtitle.setText("共 " + detail.entries.size() + " 个站台 · 点线路查看实时到站");
+        subtitle.setText("共 " + detail.entries.size() + " 个站台，点线路查看实时到站");
         int platform = 0;
         for (Models.StationEntry entry : detail.entries) {
             if (entry.lines.isEmpty()) continue;

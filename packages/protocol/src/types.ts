@@ -107,6 +107,8 @@ export interface BusInfo {
   busId?: string;
   order?: number;
   distance?: number;
+  /** 车辆距目标站/当前站的距离（米），上游真实字段 */
+  distanceToSc?: number;
   time?: number;
   lat?: number;
   lng?: number;
@@ -207,5 +209,16 @@ export interface PhysicalStationGroup {
 export interface StationDetailData {
   stationList: PhysicalStationGroup[];
   menuStyle?: number;
+  [k: string]: unknown;
+}
+
+/** 官方 App 明文 /api/bus/line!timeTable.action 的结构（仅动态车辆与线路状态）。 */
+export interface LineTimeTableData {
+  line?: LineInfo;
+  buses?: BusInfo[];
+  targetOrder?: number;
+  realData?: boolean;
+  depDesc?: string;
+  predictionText?: string;
   [k: string]: unknown;
 }
