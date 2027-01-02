@@ -70,6 +70,8 @@ public class LineScreen extends Screen {
     private boolean loadedOnce;
     private boolean retrying;
     private boolean timetableRequested;
+    private String lastAnnounced;
+    private boolean lastLoadFailed;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private Runnable ticker;
     private boolean visible;
@@ -253,6 +255,7 @@ public class LineScreen extends Screen {
     @Override
     public void onResume() {
         visible = true;
+        lastAnnounced = null;
         refresh();
         startTicker();
     }
@@ -338,10 +341,19 @@ public class LineScreen extends Screen {
                     loading = false;
                     loadedOnce = true;
                     retrying = false;
-                    if (result == null) {
+                    if (result == null || result.stops.isEmpty()) {
+                        Models.Detail empty = result != null ? result : new Models.Detail();
+                        detail = empty;
+                        renderDetail();
                         etaView.setText("没有取到线路数据");
                         etaSubView.setText("可能线路已调整，返回重新搜索试试");
-                        Ui.announce(etaView, "没有取到线路数据，可能线路已调整");
+                        updatedView.setText("更新于 " + Format.nowClock());
+                        String msg = "没有取到线路数据，可能线路已调整";
+                        lastLoadFailed = true;
+                        if (!msg.equals(lastAnnounced)) {
+                            Ui.announce(etaView, msg);
+                            lastAnnounced = msg;
+                        }
                         return;
                     }
                     detail = result;
@@ -363,10 +375,17 @@ public class LineScreen extends Screen {
                     if (result.nearStnOrder > 0) {
                         // 服务端认为离用户最近的是哪一站
                     }
+                    boolean recovered = lastLoadFailed;
+                    lastLoadFailed = false;
+                    lastAnnounced = null;
                     renderDetail();
                     recordHistory(result);
                     maybeLoadTimetable(result);
                     maybeLoadSummary();
+                    if (recovered) {
+                        Ui.announce(updatedView, "线路信息已更新");
+                        lastAnnounced = "线路信息已更新";
+                    }
                 },
                 error -> {
                     loading = false;
@@ -382,7 +401,12 @@ public class LineScreen extends Screen {
                     etaView.setText("加载失败");
                     etaSubView.setText(friendly(error));
                     updatedView.setText("下拉返回重试");
-                    Ui.announce(etaView, "加载失败，" + friendly(error));
+                    String msg = "加载失败，" + friendly(error);
+                    lastLoadFailed = true;
+                    if (!msg.equals(lastAnnounced)) {
+                        Ui.announce(etaView, msg);
+                        lastAnnounced = msg;
+                    }
                 });
     }
 
@@ -651,8 +675,15 @@ public class LineScreen extends Screen {
             statuses.add("你在这" + (nearestDistance > 0 ? "，距离 " + Geo.formatDistance(nearestDistance) : ""));
         }
         if (alight) statuses.add("下车站");
-        if (statuses.isEmpty()) statuses.add(passed ? "已过站" : "未到");
-        Ui.accessibleButton(cell, s.sn + "，" + TextUtils.join("，", statuses) + "，点按设置上下车提醒");
+        if (bus != null) {
+            if (passed) {
+                statuses.add("已过站");
+            } else if (statuses.isEmpty()) {
+                statuses.add("未到");
+            }
+        }
+        String status = statuses.isEmpty() ? "" : "，" + TextUtils.join("，", statuses);
+        Ui.accessibleButton(cell, s.sn + status + "，点按设置上下车提醒");
         return cell;
     }
 

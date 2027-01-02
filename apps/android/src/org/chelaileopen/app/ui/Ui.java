@@ -70,7 +70,7 @@ public final class Ui {
                 LINE = 0xFF6B7280;
                 TRACK = 0xFF6B7280;
                 DOT_PASSED = 0xFF4B5563;
-                DOT_FUTURE = 0xFF00429B;
+                DOT_FUTURE = 0xFF5B21B6;
             } else {
                 BG = 0xFFF5F7FA;
                 SURFACE = 0xFFFFFFFF;
@@ -106,7 +106,7 @@ public final class Ui {
                 LINE = 0xFF7A7A7A;
                 TRACK = 0xFF6A6A6A;
                 DOT_PASSED = 0xFFA8A8A8;
-                DOT_FUTURE = 0xFF8CC8FF;
+                DOT_FUTURE = 0xFFB79CFF;
             } else {
                 BG = 0xFF0E1116;
                 SURFACE = 0xFF161B22;

@@ -31,6 +31,8 @@ public class NearbyScreen extends Screen {
     private boolean loading;
     private boolean visible;
     private boolean locating;
+    private String lastAnnounced;
+    private boolean lastLoadFailed;
 
     private Models.NearLines currentNear;
     private final Map<String, Models.NearStation> nearestBySid = new HashMap<>();
@@ -146,16 +148,17 @@ public class NearbyScreen extends Screen {
             } else if (manual) {
                 toast("没有匹配到城市，请手动选择");
             }
-            load(true);
+            load(manual);
         }, error -> {
             if (manual) toast("定位城市失败：" + error.getMessage());
-            load(true);
+            load(manual);
         });
     }
 
     @Override
     public void onResume() {
         visible = true;
+        lastAnnounced = null;
         load(false);
         startTicker();
         handler.postDelayed(this::maybeAutoLocate, 700);
@@ -189,10 +192,13 @@ public class NearbyScreen extends Screen {
         if (loading) return;
         loading = true;
         if (manual) {
+            lastAnnounced = null;
             updatedView.setText("正在刷新…");
             updatedView.setContentDescription(null);
             updatedView.setOnClickListener(null);
             updatedView.setClickable(false);
+            updatedView.setMinimumHeight(0);
+            updatedView.setGravity(Gravity.TOP | Gravity.START);
         }
         final double lat = app.lat();
         final double lng = app.lng();
@@ -236,7 +242,16 @@ public class NearbyScreen extends Screen {
             updatedView.setContentDescription(null);
             updatedView.setOnClickListener(null);
             updatedView.setClickable(false);
+            updatedView.setMinimumHeight(0);
+            updatedView.setGravity(Gravity.TOP | Gravity.START);
             render(currentNear);
+            boolean recovered = lastLoadFailed || manual;
+            lastLoadFailed = false;
+            lastAnnounced = null;
+            if (recovered) {
+                Ui.announce(updatedView, "附近线路已更新");
+                lastAnnounced = "附近线路已更新";
+            }
         }, error -> {
             loading = false;
             if (!visible) return;
@@ -248,7 +263,13 @@ public class NearbyScreen extends Screen {
                 updatedView.setTextColor(Ui.MUTED);
                 load(true);
             });
-            Ui.announce(updatedView, msg);
+            updatedView.setMinimumHeight(Ui.dp(host, 48));
+            updatedView.setGravity(Gravity.CENTER_VERTICAL);
+            lastLoadFailed = true;
+            if (!msg.equals(lastAnnounced)) {
+                Ui.announce(updatedView, msg);
+                lastAnnounced = msg;
+            }
         });
     }
 
