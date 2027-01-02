@@ -39,6 +39,11 @@ public final class Format {
         if (bus != null && bus.order > 0 && d.targetOrder > 0) {
             int stopsLeft = d.targetOrder - bus.order;
             if (stopsLeft < 0) return d.depDesc.isEmpty() ? "车辆已过站" : "等待下一班";
+            Models.BusTravel travel = bus.travelFor(d.targetOrder);
+            if (travel != null && travel.travelTime > 0) {
+                int minutes = (travel.travelTime + 59) / 60;
+                return (stopsLeft > 0 ? "还有 " + stopsLeft + " 站 · " : "") + "约 " + minutes + " 分钟";
+            }
             if (stopsLeft == 0) return "车辆即将到站";
             return "还有 " + stopsLeft + " 站";
         }
@@ -53,7 +58,7 @@ public final class Format {
     public static Models.Bus nearestBus(Models.Detail d) {
         Models.Bus best = null;
         for (Models.Bus b : d.buses) {
-            if (b.order < d.targetOrder) {
+            if (b.order > 0 && b.order <= d.targetOrder) {
                 if (best == null || b.order > best.order) best = b;
             }
         }
