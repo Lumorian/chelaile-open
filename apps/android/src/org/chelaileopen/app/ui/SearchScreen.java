@@ -17,7 +17,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-/** 搜索：线路号/线路名，或地名（POI/公交站）并给出当前位置乘车推荐。 */
+/** 搜索：线路号/线路名；搜地点/公交站，公交站可看全部线路，也可按当前位置推荐直达。 */
 public class SearchScreen extends Screen {
     private EditText input;
     private LinearLayout results;
@@ -26,9 +26,11 @@ public class SearchScreen extends Screen {
     private TextView placeTab;
     private boolean searching;
     private boolean recommending;
-    private boolean openingStation;
     private boolean placeMode;
+    private boolean visible;
+    private int stationRequestSeq;
     private Models.PlaceSearch lastPlaces;
+    private String placeCityId;
     private final Map<String, String> physicalStIdCache = new HashMap<>();
 
     public SearchScreen(MainActivity host) {
@@ -109,11 +111,12 @@ public class SearchScreen extends Screen {
         }
         if (hint != null) {
             hint.setText(place
-                    ? "搜索地点或公交站，选择后按当前位置推荐直达乘车路线"
+                    ? "搜索地点或公交站；点公交站查看经过本站的全部线路，点地点可按当前位置推荐直达路线"
                     : "在 " + app.cityName() + " 的线路表里搜索，离线也能用（首次需联网下载线路表）");
         }
         if (results != null) results.removeAllViews();
         lastPlaces = null;
+        placeCityId = null;
     }
 
     private void updateModeStyles() {
@@ -134,9 +137,11 @@ public class SearchScreen extends Screen {
         searching = true;
         hint.setText("正在搜索「" + kw + "」…");
         if (placeMode) {
-            app.run(() -> app.api.searchPlaces(kw), places -> {
+            final String cityId = app.cityId();
+            app.run(() -> app.api.searchPlaces(kw, cityId), places -> {
                 searching = false;
                 lastPlaces = places;
+                placeCityId = cityId;
                 if (places == null || places.count() == 0) {
                     hint.setText("没有找到「" + kw + "」相关的地点或公交站");
                     results.removeAllViews();
@@ -271,18 +276,18 @@ public class SearchScreen extends Screen {
             toast("该站点没有详情");
             return;
         }
-        if (openingStation) return;
-        final String cityId = app.cityId();
+        // 搜索结果属于发起搜索时的城市，别被随后完成的定位切换带偏。
+        final String cityId = placeCityId != null && !placeCityId.isEmpty() ? placeCityId : app.cityId();
         final String key = cityId + "|" + sId;
         String cached = physicalStIdCache.get(key);
         if (cached != null && !cached.isEmpty()) {
-            host.push(new StationScreen(host, cached, name, cityId));
+            if (visible) host.push(new StationScreen(host, cached, name, cityId));
             return;
         }
-        openingStation = true;
+        final int request = ++stationRequestSeq;
         toast("正在打开「" + name + "」…");
         app.run(() -> app.api.resolvePhysicalStId(sId, lat, lng, cityId), physicalId -> {
-            openingStation = false;
+            if (!visible || request != stationRequestSeq) return;
             if (physicalId == null || physicalId.isEmpty()) {
                 toast("没有找到该站点的线路信息");
                 return;
@@ -290,9 +295,21 @@ public class SearchScreen extends Screen {
             physicalStIdCache.put(key, physicalId);
             host.push(new StationScreen(host, physicalId, name, cityId));
         }, error -> {
-            openingStation = false;
+            if (!visible || request != stationRequestSeq) return;
             toast("打开站点失败：" + friendly(error));
         });
+    }
+
+    @Override
+    public void onResume() {
+        visible = true;
+    }
+
+    @Override
+    public void onPause() {
+        visible = false;
+        // 离页后旧请求结果作废，避免异步返回把站点详情盖到别的 Tab 上。
+        stationRequestSeq++;
     }
 
     private void recommend(Target target) {

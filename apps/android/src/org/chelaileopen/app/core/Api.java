@@ -438,7 +438,13 @@ public class Api {
 
     /** 官方地名搜索：POI + 公交站 + 相关线路。参数名必须是 key。 */
     public Models.PlaceSearch searchPlaces(String key) throws Exception {
+        return searchPlaces(key, null);
+    }
+
+    /** 指定搜索所属城市，保证后续站点详情查询与搜索结果处于同一城市。 */
+    public Models.PlaceSearch searchPlaces(String key, String cityId) throws Exception {
         Map<String, String> p = baseParams();
+        if (cityId != null && !cityId.isEmpty()) p.put("cityId", cityId);
         p.put("key", key == null ? "" : key.trim());
         return Models.PlaceSearch.from(getJson("/api/bus/query!encryptedNSearch.action", p, false));
     }

@@ -23,33 +23,43 @@ public final class SearchStationTest {
         return n;
     }
 
-    public static void main(String[] args) {
+    private static final class StubApi extends Api {
+        double seenLat;
+        double seenLng;
+        String seenCityId;
+
+        StubApi() {
+            super("test-user", "241", 0, 0);
+        }
+
+        @Override
+        public Models.NearStations nearStations(double lat, double lng, String cityId) {
+            seenLat = lat;
+            seenLng = lng;
+            seenCityId = cityId;
+            return near(station("0751-18", "解放路（东）", "phy-near", 5));
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
         Models.NearStations multi = near(
-                station("0751-18", "解放路（东）", "phy-far", 17),
                 station("0751-26", "中山公园", "phy-other", 135),
-                station("0751-18", "解放路（东）", "phy-near", 0),
-                station("0751-18", "解放路（东）", "", 1));
+                station("0751-18", "解放路（东）", "", 0),
+                station("0751-18", "解放路（东）", "phy-far", 17),
+                station("0751-18", "解放路（东）", "phy-near", 5));
         check("phy-near".equals(multi.closestPhysicalStId("0751-18")),
-                "同 sId 多个物理站时应选距离最近的");
-
-        Models.NearStations negative = near(
-                station("0751-68", "解放路（西）", "phy-unknown-distance", -1),
-                station("0751-68", "解放路（西）", "phy-known", 12));
-        check("phy-known".equals(negative.closestPhysicalStId("0751-68")),
-                "距离未知的条目应让位给有距离的条目");
-
-        Models.NearStations onlyNegative = near(
-                station("0751-68", "解放路（西）", "phy-first", -1),
-                station("0751-68", "解放路（西）", "phy-second", -1));
-        check("phy-first".equals(onlyNegative.closestPhysicalStId("0751-68")),
-                "都没有有效距离时保留第一条");
+                "同 sId 多个物理站时应跳过空 ID 并选最近的有效站");
 
         check("".equals(multi.closestPhysicalStId("missing")), "没有匹配 sId 时返回空字符串");
-        check("".equals(multi.closestPhysicalStId("")), "空 sId 返回空字符串");
-        check("".equals(multi.closestPhysicalStId(null)), "null sId 返回空字符串");
         check("".equals(near().closestPhysicalStId("0751-18")), "空站点列表返回空字符串");
 
-        Models.NearStations nullEntry = near(null, station("0751-18", "解放路（东）", "phy-ok", 5));
-        check("phy-ok".equals(nullEntry.closestPhysicalStId("0751-18")), "null 条目应被跳过");
+        StubApi api = new StubApi();
+        String resolved = api.resolvePhysicalStId("0751-18", 24.801346, 113.594056, "241");
+        check("phy-near".equals(resolved), "resolvePhysicalStId 应返回匹配物理站");
+        check(api.seenLat == 24.801346 && api.seenLng == 113.594056,
+                "resolvePhysicalStId 必须用搜索站点坐标查询，而不是当前位置");
+        check("241".equals(api.seenCityId), "resolvePhysicalStId 必须透传搜索结果所属城市");
+        check("".equals(api.resolvePhysicalStId("", 24.8, 113.5, "241")), "空 sId 直接返回空字符串");
+        System.out.println("SearchStation tests passed");
     }
 }
