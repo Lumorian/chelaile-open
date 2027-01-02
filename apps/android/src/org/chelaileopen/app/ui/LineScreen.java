@@ -556,7 +556,7 @@ public class LineScreen extends Screen {
             boolean isNearest = st.order == nearest;
             boolean isAlight = alightOrder > 0 && st.order == alightOrder;
             if (isNearest) focusIndex = index;
-            View cell = timelineCell(st, passed, busNext, isNearest, isAlight, bus, markerHeight, nameHeight);
+            View cell = timelineCell(st, passed, busNext, isNearest, isAlight, bus, markerHeight, nameHeight, cellWidth);
             track.addView(cell, new LinearLayout.LayoutParams(cellWidth, ViewGroup.LayoutParams.WRAP_CONTENT));
             index++;
         }
@@ -580,7 +580,7 @@ public class LineScreen extends Screen {
 
     /** 横向时间轴的单个站点格：站名、轨道圆点、状态标签；尺寸随字号放大以免裁切。 */
     private View timelineCell(Models.Stop s, boolean passed, boolean busNext, boolean nearest, boolean alight,
-                              Models.Bus bus, int markerHeight, int nameHeight) {
+                              Models.Bus bus, int markerHeight, int nameHeight, int cellWidth) {
         LinearLayout cell = Ui.column(host);
         cell.setGravity(Gravity.CENTER_HORIZONTAL);
         cell.setPadding(Ui.dp(host, 2), Ui.dp(host, 4), Ui.dp(host, 2), Ui.dp(host, 2));
@@ -625,28 +625,25 @@ public class LineScreen extends Screen {
         if (nearest) {
             String dist = nearestDistance > 0 ? Geo.formatDistance(nearestDistance) : "";
             String label = dist.isEmpty() ? "你在这" : "你在这（" + dist + "）";
-            cell.addView(timelineChip(label, Ui.ACCENT_DIM, Ui.GREEN));
+            cell.addView(timelineChip(label, Ui.ACCENT_DIM, Ui.GREEN, cellWidth));
         } else if (busNext) {
-            cell.addView(timelineChip("车辆下一站", Ui.ACCENT_DIM, Ui.ACCENT));
+            cell.addView(timelineChip("车辆下一站", Ui.ACCENT_DIM, Ui.ACCENT, cellWidth));
         } else if (alight) {
-            cell.addView(timelineChip("下车站", Ui.SURFACE2, Ui.ORANGE));
+            cell.addView(timelineChip("下车站", Ui.SURFACE2, Ui.ORANGE, cellWidth));
         } else {
             cell.addView(Ui.text(host, " ", 10, Ui.FAINT, false));
         }
-        String status;
+        List<String> statuses = new ArrayList<>();
         if (busNext) {
             double dist = bus == null ? -1 : (bus.distanceToSc > 0 ? bus.distanceToSc : bus.distanceToWaitStn);
-            status = dist > 0 ? "车辆下一站，距 " + Geo.formatDistance((int) dist) : "车辆下一站，即将到站";
-        } else if (nearest) {
-            status = "你在这" + (nearestDistance > 0 ? "，距离 " + Geo.formatDistance(nearestDistance) : "");
-        } else if (alight) {
-            status = "下车站";
-        } else if (passed) {
-            status = "已过站";
-        } else {
-            status = "未到";
+            statuses.add(dist > 0 ? "车辆下一站，距 " + Geo.formatDistance((int) dist) : "车辆下一站，即将到站");
         }
-        Ui.accessibleButton(cell, s.sn + "，" + status + "，点按设置上下车提醒");
+        if (nearest) {
+            statuses.add("你在这" + (nearestDistance > 0 ? "，距离 " + Geo.formatDistance(nearestDistance) : ""));
+        }
+        if (alight) statuses.add("下车站");
+        if (statuses.isEmpty()) statuses.add(passed ? "已过站" : "未到");
+        Ui.accessibleButton(cell, s.sn + "，" + TextUtils.join("，", statuses) + "，点按设置上下车提醒");
         return cell;
     }
 
@@ -868,12 +865,11 @@ public class LineScreen extends Screen {
         return item;
     }
 
-    private TextView timelineChip(String label, int bg, int fg) {
+    private TextView timelineChip(String label, int bg, int fg, int cellWidth) {
         TextView chip = Ui.chip(host, label, bg, fg);
         chip.setGravity(Gravity.CENTER);
         chip.setSingleLine(false);
-        chip.setMaxLines(2);
-        chip.setMaxWidth(Ui.dp(host, 112));
+        chip.setMaxWidth(Math.max(Ui.dp(host, 80), cellWidth - Ui.dp(host, 4)));
         return chip;
     }
 

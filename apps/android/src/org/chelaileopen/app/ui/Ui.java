@@ -291,7 +291,8 @@ public final class Ui {
             super(c);
             setOrientation(HORIZONTAL);
             setGravity(android.view.Gravity.CENTER);
-            setBackground(round(bg, dp(c, 10)));
+            setBackground(surface(c, bg, dp(c, 10)));
+            setMinimumHeight(dp(c, 48));
             int ph = dp(c, 12), pv = dp(c, 10);
             setPadding(ph, pv, ph, pv);
             setClickable(true);
@@ -306,7 +307,7 @@ public final class Ui {
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             lp.leftMargin = dp(c, 6);
             addView(label, lp);
-            setContentDescription(text);
+            accessibleButton(this, text);
         }
 
         public void setLabel(CharSequence text) {

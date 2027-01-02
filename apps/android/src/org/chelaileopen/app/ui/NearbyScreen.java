@@ -188,7 +188,12 @@ public class NearbyScreen extends Screen {
     private void load(boolean manual) {
         if (loading) return;
         loading = true;
-        if (manual) updatedView.setText("正在刷新…");
+        if (manual) {
+            updatedView.setText("正在刷新…");
+            updatedView.setContentDescription(null);
+            updatedView.setOnClickListener(null);
+            updatedView.setClickable(false);
+        }
         final double lat = app.lat();
         final double lng = app.lng();
         final String cityId = app.cityId();

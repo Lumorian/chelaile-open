@@ -337,6 +337,9 @@ public class SettingsScreen extends Screen {
         filter.setHint("搜索城市名或拼音");
         filter.setHintTextColor(Ui.FAINT);
         filter.setTextColor(Ui.TEXT);
+        filter.setBackground(Ui.surface(host, Ui.SURFACE2, Ui.dp(host, 8)));
+        int filterPad = Ui.dp(host, 12);
+        filter.setPadding(filterPad, filterPad, filterPad, filterPad);
         filter.setSingleLine(true);
         box.addView(filter, Ui.matchWrap());
         ListView listView = new ListView(host);
