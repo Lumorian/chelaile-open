@@ -258,3 +258,124 @@ test("geo：stationToWgs 优先使用服务端给的 wgs 坐标", () => {
   const plain = stationToWgs({ lat: 24.81, lng: 113.59 });
   assert.deepEqual(plain, { lat: 24.81, lng: 113.59 });
 });
+
+test("client.getLineDetail：非韶关 H5 无车时回退 App 明文 timeTable", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls: string[] = [];
+  const encryptJson = (data: unknown): string => {
+    const cipher = createCipheriv("aes-256-ecb", new TextEncoder().encode(AES_KEY), null);
+    const plain = Buffer.from(JSON.stringify(data), "utf8");
+    return Buffer.concat([cipher.update(plain), cipher.final()]).toString("base64");
+  };
+  const staticDetail = {
+    line: { lineId: "L1", name: "38路", startSn: "起点", endSn: "终点", state: -5, desc: "暂无车辆" },
+    stations: [],
+    buses: [],
+    targetOrder: 0,
+    predictionText: "暂无车辆",
+    depDesc: "暂无车辆",
+    realData: false
+  };
+  const timeTable = {
+    line: { lineId: "L1", name: "38路", startSn: "起点", endSn: "终点", state: 1, desc: "即将到站" },
+    buses: [{ order: 8, distanceToSc: 120 }],
+    targetOrder: 6,
+    realData: true
+  };
+
+  try {
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.includes("/api/bus/line!encryptedLineDetail.action")) {
+        const body = `**YGKJ${JSON.stringify({
+          jsonr: { status: "00", data: { encryptResult: encryptJson(staticDetail) } }
+        })}YGKJ##`;
+        return new Response(body, { status: 200 });
+      }
+      if (url.includes("/api/bus/line!timeTable.action")) {
+        const body = `**YGKJ${JSON.stringify({ jsonr: { status: "00", data: timeTable } })}YGKJ##`;
+        return new Response(body, { status: 200 });
+      }
+      throw new Error("unexpected url " + url);
+    }) as typeof fetch;
+
+    const client = new ChelaileClient({ baseUrl: "https://h5.test", cityId: "006" });
+    const detail = await client.getLineDetail({
+      lineId: "L1",
+      lineName: "38路",
+      direction: 1,
+      stationName: "人民广场",
+      nextStationName: "下一站",
+      targetOrder: 0,
+      cityId: "006"
+    });
+    assert.equal(detail.buses.length, 1);
+    assert.equal(detail.buses[0].order, 8);
+    assert.equal(detail.buses[0].distanceToSc, 120);
+    assert.equal(detail.realData, true);
+    assert.equal(detail.targetOrder, 6);
+    assert.equal(detail.predictionText, "");
+    assert.equal(detail.depDesc, "即将到站");
+    assert.equal(detail.line.state, 1);
+    assert.equal(detail.line.desc, "即将到站");
+
+    const timeTableCall = calls.find((u) => u.includes("timeTable.action"));
+    assert.ok(timeTableCall, "应请求 App 明文 timeTable");
+    const u = new URL(timeTableCall!);
+    assert.equal(u.searchParams.get("s"), "android");
+    assert.equal(u.searchParams.get("cityId"), "006");
+    assert.equal(u.searchParams.get("lineId"), "L1");
+    assert.equal(u.searchParams.get("direction"), "1");
+    assert.equal(u.searchParams.get("targetOrder"), "0");
+    assert.equal(u.searchParams.get("sign"), "1");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("client.getLineDetail：timeTable 失败时保留静态详情", async () => {
+  const originalFetch = globalThis.fetch;
+  const encryptJson = (data: unknown): string => {
+    const cipher = createCipheriv("aes-256-ecb", new TextEncoder().encode(AES_KEY), null);
+    const plain = Buffer.from(JSON.stringify(data), "utf8");
+    return Buffer.concat([cipher.update(plain), cipher.final()]).toString("base64");
+  };
+  const staticDetail = {
+    line: { lineId: "L2", name: "1路", startSn: "A", endSn: "B", state: 0, desc: "首班未发" },
+    stations: [],
+    buses: [],
+    targetOrder: 0,
+    realData: false
+  };
+  try {
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes("/api/bus/line!encryptedLineDetail.action")) {
+        return new Response(
+          `**YGKJ${JSON.stringify({ jsonr: { status: "00", data: { encryptResult: encryptJson(staticDetail) } } })}YGKJ##`,
+          { status: 200 }
+        );
+      }
+      if (url.includes("/api/bus/line!timeTable.action")) {
+        return new Response(`**YGKJ${JSON.stringify({ jsonr: { status: "500", errmsg: "err" } })}YGKJ##`, { status: 200 });
+      }
+      throw new Error("unexpected url " + url);
+    }) as typeof fetch;
+    const client = new ChelaileClient({ baseUrl: "https://h5.test", cityId: "006" });
+    const detail = await client.getLineDetail({
+      lineId: "L2",
+      lineName: "1路",
+      direction: 0,
+      stationName: "A",
+      nextStationName: "B",
+      targetOrder: 0,
+      cityId: "006"
+    });
+    assert.equal(detail.buses.length, 0);
+    assert.equal(detail.line.desc, "首班未发");
+    assert.equal(detail.realData, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

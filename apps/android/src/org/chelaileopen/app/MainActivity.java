@@ -103,8 +103,10 @@ public class MainActivity extends Activity {
             item.setGravity(Gravity.CENTER);
             item.setMinimumHeight(Ui.dp(this, 48));
             ImageView icon = Ui.image(this, iconRes[i], Ui.MUTED);
+            icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
             TextView label = Ui.text(this, labels[i], 11, Ui.MUTED, false);
             label.setGravity(Gravity.CENTER);
+            label.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
             item.addView(icon, new LinearLayout.LayoutParams(Ui.dp(this, 24), Ui.dp(this, 24)));
             LinearLayout.LayoutParams labelLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             labelLp.topMargin = Ui.dp(this, 2);

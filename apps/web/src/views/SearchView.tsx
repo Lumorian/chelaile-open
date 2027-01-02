@@ -5,8 +5,8 @@ import { useStore } from "../store.tsx";
 import type { LineSummary } from "../../../../packages/protocol/src/index.ts";
 
 export function SearchView() {
-  const { city, navigate, favorites } = useStore();
-  const [keyword, setKeyword] = useState("");
+  const { city, navigate, favorites, lastSearch, setLastSearch } = useStore();
+  const [keyword, setKeyword] = useState(lastSearch);
   const [results, setResults] = useState<LineSummary[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -17,10 +17,11 @@ export function SearchView() {
   }, []);
 
   useEffect(() => {
-    if (!city) return;
     const kw = keyword.trim();
-    if (!kw) {
+    if (!city || !kw) {
       setResults([]);
+      setError(null);
+      setLoading(false);
       return;
     }
     let alive = true;
@@ -47,12 +48,21 @@ export function SearchView() {
         <input
           ref={inputRef}
           value={keyword}
-          onChange={(e) => setKeyword(e.target.value)}
+          onChange={(e) => {
+            setKeyword(e.target.value);
+            setLastSearch(e.target.value);
+          }}
           placeholder={"在 " + (city?.cityName ?? "全部城市") + " 搜索线路"}
           enterKeyHint="search"
         />
         {keyword ? (
-          <button onClick={() => setKeyword("")} style={{ color: "var(--text-tertiary)" }}>
+          <button
+            onClick={() => {
+              setKeyword("");
+              setLastSearch("");
+            }}
+            style={{ color: "var(--text-tertiary)" }}
+          >
             ✕
           </button>
         ) : null}
@@ -63,7 +73,14 @@ export function SearchView() {
           <div className="section-title">热门搜索</div>
           <div className="chip-row">
             {hotKeywords.map((k) => (
-              <button key={k} className="chip" onClick={() => setKeyword(k)}>
+              <button
+                key={k}
+                className="chip"
+                onClick={() => {
+                  setKeyword(k);
+                  setLastSearch(k);
+                }}
+              >
                 {k}
               </button>
             ))}
