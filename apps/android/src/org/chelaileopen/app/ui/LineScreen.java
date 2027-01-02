@@ -205,8 +205,12 @@ public class LineScreen extends Screen {
     }
 
     private String directionText() {
-        String s = line.startSn == null ? "" : line.startSn;
-        String e = line.endSn == null ? "" : line.endSn;
+        return directionText(line.startSn, line.endSn);
+    }
+
+    private String directionText(String start, String end) {
+        String s = start == null ? "" : start;
+        String e = end == null ? "" : end;
         if (s.isEmpty() && e.isEmpty()) return "";
         return s + "  →  " + e;
     }
@@ -410,7 +414,7 @@ public class LineScreen extends Screen {
 
         Models.Line l = d.line != null && !d.line.name.isEmpty() ? d.line : line;
         nameView.setText(displayName(l));
-        directionView.setText((l.startSn == null ? "" : l.startSn) + "  →  " + (l.endSn == null ? "" : l.endSn));
+        directionView.setText(directionText(l.startSn, l.endSn));
         setDirectionA11y(directionView, l.startSn, l.endSn);
         metaFlow.removeAllViews();
         renderMetaChips(l, d);
