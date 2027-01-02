@@ -52,6 +52,7 @@ public class LineScreen extends Screen {
     private TextView nameView;
     private TextView directionView;
     private TextView metaView;
+    private TextView stationButton;
     private TextView etaView;
     private TextView etaSubView;
     private LinearLayout etaCard;
@@ -116,6 +117,10 @@ public class LineScreen extends Screen {
         root.addView(Ui.space(host, 10));
 
         etaCard = Ui.card(host);
+        stationButton = Ui.button(host, "选择候车站", Ui.ACCENT_DIM, Ui.ACCENT, v -> chooseStation());
+        stationButton.setVisibility(View.GONE);
+        etaCard.addView(stationButton, Ui.matchWrap());
+        etaCard.addView(Ui.space(host, 8));
         etaView = Ui.text(host, "正在获取实时信息…", 22, Ui.TEXT, true);
         etaCard.addView(etaView);
         etaSubView = Ui.text(host, "", 13, Ui.MUTED, false);
@@ -252,7 +257,7 @@ public class LineScreen extends Screen {
     }
 
     /**
-     * 统一“你在这”：用应用当前坐标对全部站点求几何最近。
+     * 计算最近站：用应用当前坐标对全部站点求几何最近。
      * lineDetail/附近接口的 nearStnOrder 可能来自旧定位或服务端缓存的用户位置，
      * 不同线路刷新时机不同会造成同一位置显示不同站，所以这里以本机 GPS 为准。
      */
@@ -281,6 +286,55 @@ public class LineScreen extends Screen {
         return nearestOrder;
     }
 
+    private int boardingOrder() {
+        return targetOrder > 0 && stopAt(targetOrder) != null ? targetOrder : nearestOrder(detail);
+    }
+
+    private void chooseStation() {
+        if (detail == null || detail.stops.isEmpty()) return;
+        List<Models.Stop> stops = detail.stops;
+        String[] labels = new String[stops.size()];
+        int current = boardingOrder();
+        int checked = -1;
+        for (int i = 0; i < stops.size(); i++) {
+            Models.Stop s = stops.get(i);
+            labels[i] = s.order + " · " + s.sn;
+            if (s.order == current) checked = i;
+        }
+        new AlertDialog.Builder(host)
+                .setTitle("选择候车站 · " + displayName(line))
+                .setSingleChoiceItems(labels, checked, (dialog, i) -> {
+                    dialog.dismiss();
+                    selectStation(stops.get(i).order);
+                })
+                .setNeutralButton("最近站", (dialog, i) -> selectStation(nearestOrder(detail)))
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void selectStation(int order) {
+        Models.Stop stop = stopAt(order);
+        if (stop == null || order <= 0) {
+            toast("没有找到该站，请重新选择");
+            return;
+        }
+        if (order == targetOrder) return;
+        targetOrder = order;
+        preferApplied = true;
+        if (alightOrder <= order) alightOrder = 0;
+        stationButton.setText("候车站 · " + stop.sn + "  ▾");
+        etaView.setText("正在查询到站信息…");
+        etaSubView.setText("");
+        updatedView.setText("");
+        busesBox.setVisibility(View.GONE);
+        timetableRequested = false;
+        timetableBox.setVisibility(View.GONE);
+        refreshPlanCard(detail);
+        renderTimeline(detail);
+        renderHistory(detail);
+        refresh();
+    }
+
     private void refresh() {
         if (loading) return;
         loading = true;
@@ -298,6 +352,11 @@ public class LineScreen extends Screen {
         app.run(() -> app.api.lineDetail(line.lineId, lineName, direction, sn, nn, line.lineNo, order, cityId),
                 result -> {
                     loading = false;
+                    // 刷新期间可能已切站，只查询最新选择。
+                    if (order != targetOrder) {
+                        refresh();
+                        return;
+                    }
                     loadedOnce = true;
                     retrying = false;
                     if (result == null) {
@@ -311,18 +370,22 @@ public class LineScreen extends Screen {
                         for (Models.Stop s : result.stops) {
                             if (s.sn.equals(preferStationName)) {
                                 if (s.order != targetOrder) {
-                                    targetOrder = s.order;
-                                    renderDetail();
-                                    refresh();
+                                    selectStation(s.order);
                                     return;
                                 }
                                 break;
                             }
                         }
                     }
-                    if (targetOrder <= 0 && result.targetOrder > 0) targetOrder = result.targetOrder;
-                    if (result.nearStnOrder > 0) {
-                        // 服务端认为离用户最近的是哪一站
+                    if (stopAt(targetOrder) == null && !result.stops.isEmpty()) {
+                        targetOrder = stopAt(result.targetOrder) != null ? result.targetOrder : nearestOrder(result);
+                    }
+                    // 有些城市只返回默认站的预测，不能把该文案套在手选站上。
+                    if (targetOrder > 0 && result.targetOrder != targetOrder) {
+                        result.targetOrder = targetOrder;
+                        result.predictionText = "";
+                        result.preArrivalTime = "";
+                        result.depDesc = "";
                     }
                     renderDetail();
                     recordHistory(result);
@@ -331,6 +394,11 @@ public class LineScreen extends Screen {
                 },
                 error -> {
                     loading = false;
+                    // 刷新期间可能已切站，只查询最新选择。
+                    if (order != targetOrder) {
+                        refresh();
+                        return;
+                    }
                     if (!retrying) {
                         retrying = true;
                         etaView.setText("网络波动，正在重试…");
@@ -386,6 +454,9 @@ public class LineScreen extends Screen {
         metaView.setText(meta);
 
         etaCard.setVisibility(View.VISIBLE);
+        Models.Stop board = stopAt(boardingOrder());
+        stationButton.setVisibility(d.stops.isEmpty() ? View.GONE : View.VISIBLE);
+        stationButton.setText(board == null ? "选择候车站" : "候车站 · " + board.sn + "  ▾");
         etaView.setText(Format.primary(d));
         etaView.setTextColor(predictionColor(d));
         List<String> sub = new ArrayList<>();
@@ -493,13 +564,14 @@ public class LineScreen extends Screen {
         timelineBox.addView(head);
 
         TextView legend = Ui.text(host, "左右滑动查看全部站点 · 点站点可设置上下车提醒\n"
-                + "灰点=已过站 · 深蓝点=车辆下一站 · 绿点=你在这 · 橙点=下车站 · 浅蓝=未到 · 🚌=车辆位置", 11, Ui.FAINT, false);
+                + "灰点=已过站 · 深蓝点=车辆下一站 · 绿点=候车站 · 橙点=下车站 · 浅蓝=未到 · 🚌=车辆位置", 11, Ui.FAINT, false);
         LinearLayout.LayoutParams llp = Ui.matchWrap();
         llp.topMargin = Ui.dp(host, 4);
         timelineBox.addView(legend, llp);
 
         Models.Bus bus = Format.nearestBus(d);
-        int nearest = nearestOrder(d);
+        int closest = nearestOrder(d);
+        int nearest = targetOrder > 0 && stopAt(targetOrder) != null ? targetOrder : closest;
         final int cellWidth = Ui.dp(host, 96);
         final int cellHeight = Ui.dp(host, 158);
 
@@ -556,7 +628,7 @@ public class LineScreen extends Screen {
             topText = dist > 0 ? "🚌 距 " + Geo.formatDistance((int) dist) : "🚌 即将到站";
             topColor = Ui.ACCENT;
         } else if (nearest) {
-            topText = "📍 你在这";
+            topText = "📍 候车站";
             topColor = Ui.GREEN;
         } else if (alight) {
             topText = "🎯 下车站";
@@ -591,8 +663,8 @@ public class LineScreen extends Screen {
         cell.addView(rail, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(host, 26)));
 
         if (nearest) {
-            String dist = nearestDistance > 0 ? " · " + Geo.formatDistance(nearestDistance) : "";
-            TextView chip = Ui.chip(host, "你在这" + dist, Ui.ACCENT_DIM, Ui.GREEN);
+            String dist = s.order == nearestOrder && nearestDistance > 0 ? " · " + Geo.formatDistance(nearestDistance) : "";
+            TextView chip = Ui.chip(host, "候车站" + dist, Ui.ACCENT_DIM, Ui.GREEN);
             chip.setSingleLine(true);
             chip.setEllipsize(android.text.TextUtils.TruncateAt.END);
             cell.addView(chip, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -620,7 +692,7 @@ public class LineScreen extends Screen {
 
     private void renderHistory(Models.Detail d) {
         historyBox.removeAllViews();
-        int order = nearestOrder(d);
+        int order = boardingOrder();
         Models.Stop target = stopAt(order);
         String stationName = target == null ? "" : target.sn;
         historyBox.setVisibility(View.VISIBLE);
@@ -643,11 +715,14 @@ public class LineScreen extends Screen {
             for (HistoryStore.Bucket b : buckets) if (b.stationOrder == stationOrder) mine.add(b);
             return new Object[]{mine, app.history.totalSamples(lineId, direction)};
         }, result -> {
+            if (order != boardingOrder()) return;
             @SuppressWarnings("unchecked")
             List<HistoryStore.Bucket> mine = (List<HistoryStore.Bucket>) result[0];
             int total = (Integer) result[1];
             renderHistoryRows(mine, total, stationName);
-        }, error -> renderHistoryRows(new ArrayList<>(), 0, stationName));
+        }, error -> {
+            if (order == boardingOrder()) renderHistoryRows(new ArrayList<>(), 0, stationName);
+        });
     }
 
     private void renderHistoryRows(List<HistoryStore.Bucket> buckets, int total, String stationName) {
@@ -704,10 +779,11 @@ public class LineScreen extends Screen {
         final int direction = line.direction;
         final int order = d.targetOrder;
         app.run(() -> app.api.depTimeTable(lineId, lineName, direction, order), tt -> {
+            if (order != boardingOrder()) return;
             timetable = tt;
             renderTimetable();
         }, error -> {
-            timetableBox.setVisibility(View.GONE);
+            if (order == boardingOrder()) timetableBox.setVisibility(View.GONE);
         });
     }
 
@@ -831,7 +907,7 @@ public class LineScreen extends Screen {
             }
             String station = null;
             if (detail != null) {
-                Models.Stop s = stopAt(nearestOrder(detail));
+                Models.Stop s = stopAt(boardingOrder());
                 if (s != null) station = s.sn;
             }
             host.push(new LineScreen(host, reverse, 0, station));
@@ -843,9 +919,9 @@ public class LineScreen extends Screen {
             toast("等线路数据加载完再设置提醒");
             return;
         }
-        Models.Stop s = stopAt(nearestOrder(detail));
+        Models.Stop s = stopAt(boardingOrder());
         if (s == null) {
-            toast("没有找到你所在的站点");
+            toast("请先选择候车站");
             return;
         }
         showStationReminderDialog(s);
