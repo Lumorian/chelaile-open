@@ -37,6 +37,7 @@ public class SettingsScreen extends Screen {
     private TextView refreshValue;
     private TextView historyValue;
     private TextView appearanceValue;
+    private TextView contrastValue;
     private TextView nearbyValue;
 
     public SettingsScreen(MainActivity host) {
@@ -57,7 +58,7 @@ public class SettingsScreen extends Screen {
         root.setPadding(Ui.dp(host, 14), Ui.dp(host, 12), Ui.dp(host, 14), Ui.dp(host, 28));
 
         LinearLayout cityCard = Ui.card(host);
-        cityCard.addView(Ui.text(host, "城市", 15, Ui.TEXT, true));
+        cardTitle(cityCard, "城市");
         cityValue = Ui.text(host, app.cityName(), 13, Ui.MUTED, false);
         LinearLayout.LayoutParams lp = Ui.matchWrap();
         lp.topMargin = Ui.dp(host, 4);
@@ -75,7 +76,7 @@ public class SettingsScreen extends Screen {
         root.addView(Ui.space(host, 10));
 
         LinearLayout refreshCard = Ui.card(host);
-        refreshCard.addView(Ui.text(host, "自动刷新间隔", 15, Ui.TEXT, true));
+        cardTitle(refreshCard, "自动刷新间隔");
         refreshValue = Ui.text(host, app.refreshSeconds() + " 秒", 13, Ui.MUTED, false);
         LinearLayout.LayoutParams rlp = Ui.matchWrap();
         rlp.topMargin = Ui.dp(host, 4);
@@ -88,7 +89,7 @@ public class SettingsScreen extends Screen {
         root.addView(Ui.space(host, 10));
 
         LinearLayout appearanceCard = Ui.card(host);
-        appearanceCard.addView(Ui.text(host, "显示与字体", 15, Ui.TEXT, true));
+        cardTitle(appearanceCard, "显示与字体");
         appearanceValue = Ui.text(host, appearanceText(), 13, Ui.MUTED, false);
         LinearLayout.LayoutParams alp = Ui.matchWrap();
         alp.topMargin = Ui.dp(host, 4);
@@ -105,8 +106,32 @@ public class SettingsScreen extends Screen {
         root.addView(appearanceCard);
         root.addView(Ui.space(host, 10));
 
+        LinearLayout a11yCard = Ui.card(host);
+        cardTitle(a11yCard, "无障碍");
+        contrastValue = Ui.text(host, contrastText(), 13, Ui.MUTED, false);
+        LinearLayout.LayoutParams cvlp = Ui.matchWrap();
+        cvlp.topMargin = Ui.dp(host, 4);
+        a11yCard.addView(contrastValue, cvlp);
+        LinearLayout a11yRow = Ui.row(host);
+        a11yRow.setPadding(0, Ui.dp(host, 10), 0, 0);
+        TextView contrastBtn = Ui.button(host, "高对比度", Ui.SURFACE2, Ui.ACCENT, v -> showContrastDialog());
+        contrastBtn.setContentDescription("调整高对比度，当前" + (app.highContrast() ? "开启" : "关闭"));
+        TextView systemA11yBtn = Ui.button(host, "无障碍设置", Ui.SURFACE2, Ui.ACCENT, v -> openSystemA11y());
+        systemA11yBtn.setContentDescription("打开系统无障碍设置");
+        LinearLayout.LayoutParams ac1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        ac1.rightMargin = Ui.dp(host, 8);
+        a11yRow.addView(contrastBtn, ac1);
+        a11yRow.addView(systemA11yBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        a11yCard.addView(a11yRow);
+        TextView a11yHint = Ui.text(host, "已适配 TalkBack：按钮、线路、站点、时间轴与到站提示都有完整朗读。也可在系统无障碍设置中开启屏幕朗读。", 11, Ui.MUTED, false);
+        LinearLayout.LayoutParams ahlp = Ui.matchWrap();
+        ahlp.topMargin = Ui.dp(host, 8);
+        a11yCard.addView(a11yHint, ahlp);
+        root.addView(a11yCard);
+        root.addView(Ui.space(host, 10));
+
         LinearLayout nearbyCard = Ui.card(host);
-        nearbyCard.addView(Ui.text(host, "附近线路显示", 15, Ui.TEXT, true));
+        cardTitle(nearbyCard, "附近线路显示");
         nearbyValue = Ui.text(host, nearbyModeLabel(), 13, Ui.MUTED, false);
         LinearLayout.LayoutParams nlp = Ui.matchWrap();
         nlp.topMargin = Ui.dp(host, 4);
@@ -119,7 +144,7 @@ public class SettingsScreen extends Screen {
         root.addView(Ui.space(host, 10));
 
         LinearLayout historyCard = Ui.card(host);
-        historyCard.addView(Ui.text(host, "本机历史到站", 15, Ui.TEXT, true));
+        cardTitle(historyCard, "本机历史到站");
         historyValue = Ui.text(host, "用于在没有实时数据时给出历史到站参考；数据只存在这台手机上，不会上传。", 12, Ui.MUTED, false);
         LinearLayout.LayoutParams hlp = Ui.matchWrap();
         hlp.topMargin = Ui.dp(host, 4);
@@ -132,7 +157,7 @@ public class SettingsScreen extends Screen {
         root.addView(Ui.space(host, 10));
 
         LinearLayout about = Ui.card(host);
-        about.addView(Ui.text(host, "关于", 15, Ui.TEXT, true));
+        cardTitle(about, "关于");
         PackageInfo installed = UpdateProvider.installed(app);
         TextView body = Ui.text(host, "车来了 Open " + installed.versionName + "\n"
                 + "一个开源的公交到站客户端，复刻自车来了 Android 版 7.6.8 的公开 H5 接口。\n\n"
@@ -168,10 +193,46 @@ public class SettingsScreen extends Screen {
         cityValue.setText(app.cityName());
         refreshValue.setText(app.refreshSeconds() + " 秒");
         if (appearanceValue != null) appearanceValue.setText(appearanceText());
+        if (contrastValue != null) contrastValue.setText(contrastText());
         if (nearbyValue != null) nearbyValue.setText(nearbyModeLabel());
         app.run(() -> app.history.totalSamples("", 0), n -> {
         }, e -> {
         });
+    }
+
+    private TextView cardTitle(LinearLayout card, String text) {
+        TextView title = Ui.text(host, text, 15, Ui.TEXT, true);
+        Ui.heading(title);
+        card.addView(title);
+        return title;
+    }
+
+    private String contrastText() {
+        return app.highContrast()
+                ? "高对比度：开启（增强文字对比与卡片边框）"
+                : "高对比度：关闭（标准配色）";
+    }
+
+    private void showContrastDialog() {
+        String[] labels = {"标准对比度（默认）", "高对比度（增强文字与边框）"};
+        int checked = app.highContrast() ? 1 : 0;
+        new AlertDialog.Builder(host)
+                .setTitle("高对比度")
+                .setSingleChoiceItems(labels, checked, (dialog, which) -> {
+                    app.setHighContrast(which == 1);
+                    dialog.dismiss();
+                    host.recreate();
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void openSystemA11y() {
+        try {
+            host.startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+        } catch (RuntimeException e) {
+            toast("无法打开系统无障碍设置：" + e.getMessage());
+        }
     }
 
     private void updateStatus(String label, boolean enabled) {
@@ -276,6 +337,9 @@ public class SettingsScreen extends Screen {
         filter.setHint("搜索城市名或拼音");
         filter.setHintTextColor(Ui.FAINT);
         filter.setTextColor(Ui.TEXT);
+        filter.setBackground(Ui.surface(host, Ui.SURFACE2, Ui.dp(host, 8)));
+        int filterPad = Ui.dp(host, 12);
+        filter.setPadding(filterPad, filterPad, filterPad, filterPad);
         filter.setSingleLine(true);
         box.addView(filter, Ui.matchWrap());
         ListView listView = new ListView(host);

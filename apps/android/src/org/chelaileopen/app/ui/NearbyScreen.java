@@ -32,6 +32,8 @@ public class NearbyScreen extends Screen {
     private boolean loading;
     private boolean visible;
     private boolean locating;
+    private String lastAnnounced;
+    private boolean lastLoadFailed;
 
     private Models.NearLines currentNear;
     private final CityBinding dataCity = new CityBinding();
@@ -60,6 +62,7 @@ public class NearbyScreen extends Screen {
         // 城市 + 定位
         LinearLayout bar = Ui.row(host);
         cityView = Ui.text(host, app.cityName() + " 附近", 20, Ui.TEXT, true);
+        Ui.heading(cityView);
         bar.addView(cityView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         TextView locate = Ui.button(host, "定位", Ui.SURFACE2, Ui.ACCENT, v -> doLocate());
         bar.addView(locate);
@@ -147,16 +150,17 @@ public class NearbyScreen extends Screen {
             } else if (manual) {
                 toast("没有匹配到城市，请手动选择");
             }
-            load(true);
+            load(manual);
         }, error -> {
             if (manual) toast("定位城市失败：" + error.getMessage());
-            load(true);
+            load(manual);
         });
     }
 
     @Override
     public void onResume() {
         visible = true;
+        lastAnnounced = null;
         load(false);
         startTicker();
         handler.postDelayed(this::maybeAutoLocate, 700);
@@ -189,7 +193,15 @@ public class NearbyScreen extends Screen {
     private void load(boolean manual) {
         if (loading) return;
         loading = true;
-        if (manual) updatedView.setText("正在刷新…");
+        if (manual) {
+            lastAnnounced = null;
+            updatedView.setText("正在刷新…");
+            updatedView.setContentDescription(null);
+            updatedView.setOnClickListener(null);
+            updatedView.setClickable(false);
+            updatedView.setMinimumHeight(0);
+            updatedView.setGravity(Gravity.TOP | Gravity.START);
+        }
         final double lat = app.lat();
         final double lng = app.lng();
         final String cityId = app.cityId();
@@ -229,16 +241,38 @@ public class NearbyScreen extends Screen {
             dataCity.loaded(cityId);
             cityView.setText(app.cityName() + " 附近");
             updatedView.setText("更新于 " + Format.nowClock());
+            updatedView.setTextColor(Ui.MUTED);
+            updatedView.setContentDescription(null);
+            updatedView.setOnClickListener(null);
+            updatedView.setClickable(false);
+            updatedView.setMinimumHeight(0);
+            updatedView.setGravity(Gravity.TOP | Gravity.START);
             render(currentNear);
+            boolean recovered = lastLoadFailed || manual;
+            lastLoadFailed = false;
+            lastAnnounced = null;
+            if (recovered) {
+                Ui.announce(updatedView, "附近线路已更新");
+                lastAnnounced = "附近线路已更新";
+            }
         }, error -> {
             loading = false;
             if (!visible) return;
-            updatedView.setText("加载失败：" + friendly(error) + "，点按重试");
+            String msg = "加载失败：" + friendly(error) + "，点按重试";
+            updatedView.setText(msg);
             updatedView.setTextColor(Ui.RED);
+            updatedView.setContentDescription(msg);
             updatedView.setOnClickListener(v -> {
                 updatedView.setTextColor(Ui.MUTED);
                 load(true);
             });
+            updatedView.setMinimumHeight(Ui.dp(host, 48));
+            updatedView.setGravity(Gravity.CENTER_VERTICAL);
+            lastLoadFailed = true;
+            if (!msg.equals(lastAnnounced)) {
+                Ui.announce(updatedView, msg);
+                lastAnnounced = msg;
+            }
         });
     }
 
@@ -254,7 +288,9 @@ public class NearbyScreen extends Screen {
         list.removeAllViews();
         if (near == null || near.groups.isEmpty()) {
             LinearLayout card = Ui.card(host);
-            card.addView(Ui.text(host, "附近没有查到线路", 15, Ui.TEXT, true));
+            TextView emptyTitle = Ui.text(host, "附近没有查到线路", 15, Ui.TEXT, true);
+            Ui.heading(emptyTitle);
+            card.addView(emptyTitle);
             TextView hint = Ui.text(host, "可能当前城市不在实时数据覆盖范围。可以到「设置」切换城市，或点「定位」重新获取位置。", 13, Ui.MUTED, false);
             LinearLayout.LayoutParams lp = Ui.matchWrap();
             lp.topMargin = Ui.dp(host, 6);
@@ -276,7 +312,9 @@ public class NearbyScreen extends Screen {
         }
         if (shown == 0) {
             LinearLayout card = Ui.card(host);
-            card.addView(Ui.text(host, "附近站点还没有实时数据", 15, Ui.TEXT, true));
+            TextView emptyTitle = Ui.text(host, "附近站点还没有实时数据", 15, Ui.TEXT, true);
+            Ui.heading(emptyTitle);
+            card.addView(emptyTitle);
             card.addView(Ui.text(host, "深夜 0-5 点多数线路没有发车，白天再来看看。", 13, Ui.MUTED, false));
             list.addView(card);
         }
@@ -321,8 +359,11 @@ public class NearbyScreen extends Screen {
         card.setClickable(true);
         Ui.setRipple(card);
         card.setOnClickListener(v -> openStation(g));
+        // 卡片本身不单独聚焦；站点标题行作为按钮朗读，线路行保留各自的朗读标签。
+        card.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
 
         LinearLayout head = Ui.row(host);
+        head.setMinimumHeight(Ui.dp(host, 48));
         String name = g.sn == null || g.sn.isEmpty() ? "附近站点" : g.sn;
         TextView nameView = Ui.text(host, name, 16, Ui.TEXT, true);
         nameView.setSingleLine(true);
@@ -330,6 +371,10 @@ public class NearbyScreen extends Screen {
         head.addView(nameView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         String dist = Geo.formatDistance(g.distance);
         head.addView(Ui.chip(host, dist.isEmpty() ? "附近" : dist, Ui.SURFACE2, Ui.MUTED));
+        String desc = name + (dist.isEmpty() ? "" : "，距离 " + dist) + "，点按查看站点详情";
+        head.setClickable(true);
+        Ui.accessibleButton(head, desc);
+        head.setOnClickListener(v -> openStation(g));
         card.addView(head);
         return card;
     }
@@ -361,6 +406,7 @@ public class NearbyScreen extends Screen {
     private View lineRow(Models.NearLine n) {
         LinearLayout row = Ui.row(host);
         row.setClickable(true);
+        row.setMinimumHeight(Ui.dp(host, 48));
         Ui.setRipple(row);
         row.setOnClickListener(v -> host.push(new LineScreen(host, n.line, n.targetStation.order, null, cityForData())));
 
@@ -376,6 +422,11 @@ public class NearbyScreen extends Screen {
         }
         row.addView(left, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         row.addView(arrivalView(n));
+        String arrival = Format.arrival(n);
+        String desc = LineScreen.displayName(n.line)
+                + (dest.isEmpty() ? "" : "，" + dest)
+                + "，" + arrival + "，点按查看线路详情";
+        Ui.accessibleButton(row, desc);
         return row;
     }
 
@@ -393,6 +444,7 @@ public class NearbyScreen extends Screen {
             final Models.NearLine n = dirs.get(i);
             LinearLayout row = Ui.row(host);
             row.setClickable(true);
+            row.setMinimumHeight(Ui.dp(host, 48));
             Ui.setRipple(row);
             row.setOnClickListener(v -> host.push(new LineScreen(host, n.line, n.targetStation.order, null, cityForData())));
             LinearLayout left = Ui.column(host);
@@ -400,6 +452,8 @@ public class NearbyScreen extends Screen {
             left.addView(Ui.text(host, dest, 13, Ui.MUTED, false));
             row.addView(left, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             row.addView(arrivalView(n));
+            String desc = LineScreen.displayName(n.line) + "，" + dest + "，" + Format.arrival(n) + "，点按查看线路详情";
+            Ui.accessibleButton(row, desc);
             LinearLayout.LayoutParams lp = Ui.matchWrap();
             lp.topMargin = Ui.dp(host, 7);
             box.addView(row, lp);

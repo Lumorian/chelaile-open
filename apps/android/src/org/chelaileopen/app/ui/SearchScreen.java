@@ -56,6 +56,8 @@ public class SearchScreen extends Screen {
         LinearLayout modes = Ui.row(host);
         lineTab = modeButton("线路", false);
         placeTab = modeButton("地点", true);
+        lineTab.setContentDescription("按线路搜索");
+        placeTab.setContentDescription("按地点搜索");
         LinearLayout.LayoutParams ml1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         ml1.rightMargin = Ui.dp(host, 8);
         modes.addView(lineTab, ml1);
@@ -72,7 +74,7 @@ public class SearchScreen extends Screen {
         input.setTextColor(Ui.TEXT);
         input.setTextSize(Ui.sp(host, 15));
         input.setSingleLine(true);
-        input.setBackground(Ui.round(Ui.SURFACE, Ui.dp(host, 10)));
+        input.setBackground(Ui.surface(host, Ui.SURFACE, Ui.dp(host, 10)));
         input.setPadding(Ui.dp(host, 12), Ui.dp(host, 8), Ui.dp(host, 12), Ui.dp(host, 8));
         input.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
         input.setOnEditorActionListener((v, actionId, event) -> {
@@ -80,7 +82,7 @@ public class SearchScreen extends Screen {
             return true;
         });
         bar.addView(input, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        TextView btn = Ui.button(host, "搜索", Ui.ACCENT, 0xFF0B1220, v -> doSearch(input.getText().toString()));
+        TextView btn = Ui.button(host, "搜索", Ui.ACCENT, Ui.ON_ACCENT, v -> doSearch(input.getText().toString()));
         LinearLayout.LayoutParams blp = Ui.wrapWrap();
         blp.leftMargin = Ui.dp(host, 8);
         bar.addView(btn, blp);
@@ -91,6 +93,7 @@ public class SearchScreen extends Screen {
         settledHint = initialHint;
         LinearLayout.LayoutParams hlp = Ui.matchWrap();
         hlp.topMargin = Ui.dp(host, 10);
+        Ui.liveRegion(hint);
         root.addView(hint, hlp);
 
         results = Ui.column(host);
@@ -127,10 +130,12 @@ public class SearchScreen extends Screen {
 
     private void updateModeStyles() {
         if (lineTab == null) return;
-        lineTab.setBackground(Ui.round(placeMode ? Ui.SURFACE2 : Ui.ACCENT_DIM, Ui.dp(host, 10)));
+        lineTab.setBackground(Ui.surface(host, placeMode ? Ui.SURFACE2 : Ui.ACCENT_DIM, Ui.dp(host, 10)));
         lineTab.setTextColor(placeMode ? Ui.MUTED : Ui.ACCENT);
-        placeTab.setBackground(Ui.round(placeMode ? Ui.ACCENT_DIM : Ui.SURFACE2, Ui.dp(host, 10)));
+        placeTab.setBackground(Ui.surface(host, placeMode ? Ui.ACCENT_DIM : Ui.SURFACE2, Ui.dp(host, 10)));
         placeTab.setTextColor(placeMode ? Ui.ACCENT : Ui.MUTED);
+        lineTab.setSelected(!placeMode);
+        placeTab.setSelected(placeMode);
     }
 
     private void doSearch(String keyword) {
@@ -218,6 +223,7 @@ public class SearchScreen extends Screen {
 
     private void section(String title) {
         TextView tv = Ui.text(host, title, 13, Ui.MUTED, true);
+        Ui.heading(tv);
         LinearLayout.LayoutParams lp = Ui.matchWrap();
         lp.topMargin = Ui.dp(host, results.getChildCount() == 0 ? 2 : 10);
         lp.bottomMargin = Ui.dp(host, 4);
@@ -232,20 +238,27 @@ public class SearchScreen extends Screen {
             if (SearchFlow.opensStationOnTap(target)) openStation(target);
             else recommend(target);
         });
+        String distText = distance >= 0 ? Geo.formatDistance(distance) : "";
         LinearLayout top = Ui.row(host);
         top.addView(Ui.text(host, title, 16, Ui.TEXT, true), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        if (distance >= 0) top.addView(Ui.chip(host, Geo.formatDistance(distance), Ui.SURFACE2, Ui.MUTED));
+        if (distance >= 0) top.addView(Ui.chip(host, distText, Ui.SURFACE2, Ui.MUTED));
         card.addView(top);
         String subText = subtitle == null || subtitle.isEmpty() ? kind : kind + "：" + subtitle;
         TextView sub = Ui.text(host, subText, 12, Ui.MUTED, false);
         LinearLayout.LayoutParams lp = Ui.matchWrap();
         lp.topMargin = Ui.dp(host, 4);
         card.addView(sub, lp);
+        Ui.accessibleButton(card, title
+                + (distText.isEmpty() ? "" : "，距离 " + distText)
+                + "，" + subText
+                + (SearchFlow.opensStationOnTap(target) ? "，点按查看本站线路" : "，点按查看乘车推荐"));
         if (SearchFlow.showsRouteLink(target)) {
             TextView route = Ui.text(host, "从当前位置到这里 →", 12, Ui.ACCENT, true);
             route.setClickable(true);
             route.setFocusable(true);
             route.setPadding(0, Ui.dp(host, 6), 0, 0);
+            // 卡片本身合并朗读，路线入口是独立操作，需要单独暴露给 TalkBack。
+            route.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
             route.setOnClickListener(v -> recommend(target));
             card.addView(route, Ui.matchWrap());
         }
@@ -263,16 +276,26 @@ public class SearchScreen extends Screen {
         LinearLayout row = Ui.row(host);
         TextView name = Ui.text(host, LineScreen.displayName(line), 17, Ui.TEXT, true);
         row.addView(name, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        String timeText = "";
         if (!line.firstTime.isEmpty() || !line.lastTime.isEmpty()) {
-            row.addView(Ui.chip(host, line.firstTime + "-" + line.lastTime, Ui.SURFACE2, Ui.MUTED));
+            timeText = line.firstTime + "-" + line.lastTime;
+            row.addView(Ui.chip(host, timeText, Ui.SURFACE2, Ui.MUTED));
         }
         card.addView(row);
-        String dir = (line.startSn == null ? "" : line.startSn) + "  →  " + (line.endSn == null ? "" : line.endSn);
+        String start = line.startSn == null ? "" : line.startSn;
+        String end = line.endSn == null ? "" : line.endSn;
+        String dir = start + "  →  " + end;
         if (extra != null && !extra.isEmpty()) dir = extra + "：" + dir;
         TextView d = Ui.text(host, dir, 12, Ui.MUTED, false);
         LinearLayout.LayoutParams lp = Ui.matchWrap();
         lp.topMargin = Ui.dp(host, 4);
         card.addView(d, lp);
+        String desc = LineScreen.displayName(line)
+                + (extra != null && !extra.isEmpty() ? "，" + extra : "")
+                + "，从 " + (start.isEmpty() ? "起点" : start) + " 开往 " + (end.isEmpty() ? "终点" : end)
+                + (timeText.isEmpty() ? "" : "，运营时间 " + timeText)
+                + "，点按查看线路";
+        Ui.accessibleButton(card, desc);
         LinearLayout.LayoutParams clp = Ui.matchWrap();
         clp.bottomMargin = Ui.dp(host, 10);
         results.addView(card, clp);
@@ -444,7 +467,9 @@ public class SearchScreen extends Screen {
         section("从当前位置到「" + target.name + "」");
         if (options == null || options.isEmpty()) {
             LinearLayout card = Ui.card(host);
-            card.addView(Ui.text(host, "暂未找到直达公交方案", 16, Ui.TEXT, true));
+            TextView emptyTitle = Ui.text(host, "暂未找到直达公交方案", 16, Ui.TEXT, true);
+            Ui.heading(emptyTitle);
+            card.addView(emptyTitle);
             TextView sub = Ui.text(host, target.isStation()
                     ? "可以点上方按钮查看「" + target.name + "」经过的全部公交线路与实时到站，也可以换一个更具体的地点名。"
                     : "可能是附近站点或目的地周边线路没有重叠。可以换一个更具体的地点名，或先在「附近」页查看当前站点的全部线路。", 12, Ui.MUTED, false);
@@ -477,6 +502,10 @@ public class SearchScreen extends Screen {
             LinearLayout.LayoutParams olp = Ui.matchWrap();
             olp.topMargin = Ui.dp(host, 6);
             card.addView(open, olp);
+            Ui.accessibleButton(card, LineScreen.displayName(o.line) + "，直达，步行 "
+                    + Geo.formatDistance(o.walkBoard) + " 到 " + o.boardName + " 上车，乘 "
+                    + (o.alightOrder - o.boardOrder) + " 站到 " + o.alightName + " 下车，步行 "
+                    + Geo.formatDistance(o.walkAlight) + " 到达 " + target.name + "，点按查看实时到站");
             LinearLayout.LayoutParams clp = Ui.matchWrap();
             clp.bottomMargin = Ui.dp(host, 10);
             results.addView(card, clp);

@@ -42,8 +42,11 @@ public class StationScreen extends Screen {
         root.setPadding(Ui.dp(host, 14), Ui.dp(host, 12), Ui.dp(host, 14), Ui.dp(host, 28));
 
         LinearLayout head = Ui.card(host);
-        head.addView(Ui.text(host, stationName.isEmpty() ? "站点" : stationName, 22, Ui.TEXT, true));
+        TextView stationTitle = Ui.text(host, stationName.isEmpty() ? "站点" : stationName, 22, Ui.TEXT, true);
+        Ui.heading(stationTitle);
+        head.addView(stationTitle);
         subtitle = Ui.text(host, "正在加载经过本站的线路…", 12, Ui.MUTED, false);
+        Ui.liveRegion(subtitle);
         LinearLayout.LayoutParams lp = Ui.matchWrap();
         lp.topMargin = Ui.dp(host, 4);
         head.addView(subtitle, lp);
@@ -87,13 +90,16 @@ public class StationScreen extends Screen {
             LinearLayout card = Ui.card(host);
             String dist = entry.distance > 0 ? Geo.formatDistance((int) entry.distance) : "";
             LinearLayout top = Ui.row(host);
-            top.addView(Ui.text(host, "站台 " + platform, 13, Ui.MUTED, true), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            TextView platformTitle = Ui.text(host, "站台 " + platform, 13, Ui.MUTED, true);
+            Ui.heading(platformTitle);
+            top.addView(platformTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             if (!dist.isEmpty()) top.addView(Ui.chip(host, dist, Ui.SURFACE2, Ui.MUTED));
             else top.addView(Ui.chip(host, entry.lines.size() + " 条线路", Ui.SURFACE2, Ui.MUTED));
             card.addView(top);
             card.addView(Ui.space(host, 6));
             for (Models.StationLine sl : entry.lines) {
                 LinearLayout row = Ui.row(host);
+                row.setMinimumHeight(Ui.dp(host, 48));
                 row.setClickable(true);
                 Ui.setRipple(row);
                 row.setOnClickListener(v -> host.push(new LineScreen(host, sl.line, sl.targetStation.order, null, cityId)));
@@ -106,6 +112,9 @@ public class StationScreen extends Screen {
                 TextView etaView = Ui.text(host, eta, 14, eta.contains("分钟") || eta.contains("即将") ? Ui.GREEN : Ui.MUTED, true);
                 etaView.setGravity(Gravity.RIGHT);
                 row.addView(etaView);
+                Ui.accessibleButton(row, LineScreen.displayName(sl.line)
+                        + (dest.isEmpty() ? "" : "，" + dest)
+                        + "，到站 " + eta + "，点按查看线路详情");
                 LinearLayout.LayoutParams rlp = Ui.matchWrap();
                 rlp.topMargin = Ui.dp(host, 10);
                 card.addView(row, rlp);

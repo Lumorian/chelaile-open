@@ -32,12 +32,13 @@ public class MainActivity extends Activity {
     private int currentTab = 0;
     private final TextView[] tabViews = new TextView[4];
     private final ImageView[] tabIcons = new ImageView[4];
+    private final LinearLayout[] tabItems = new LinearLayout[4];
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         App app = App.get(this);
-        Ui.configure(app.lightMode(), app.fontScale());
+        Ui.configure(app.lightMode(), app.fontScale(), app.highContrast());
         getWindow().setStatusBarColor(Ui.BG);
         getWindow().setNavigationBarColor(Ui.SURFACE);
         int flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE;
@@ -67,14 +68,16 @@ public class MainActivity extends Activity {
         header.setBackgroundColor(Ui.SURFACE);
         header.setPadding(Ui.dp(this, 8), Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 10));
         backView = Ui.image(this, R.drawable.ic_arrow_back, Ui.TEXT);
-        backView.setContentDescription("返回");
         backView.setClickable(true);
         Ui.setRipple(backView);
+        Ui.accessibleButton(backView, "返回");
         backView.setOnClickListener(v -> pop());
-        header.addView(backView, new LinearLayout.LayoutParams(Ui.dp(this, 40), Ui.dp(this, 40)));
+        header.addView(backView, new LinearLayout.LayoutParams(Ui.dp(this, 48), Ui.dp(this, 48)));
         titleView = Ui.text(this, "", 18, Ui.TEXT, true);
         titleView.setSingleLine(true);
         titleView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        Ui.heading(titleView);
+        Ui.liveRegion(titleView);
         LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         titleLp.leftMargin = Ui.dp(this, 6);
         header.addView(titleView, titleLp);
@@ -98,6 +101,7 @@ public class MainActivity extends Activity {
         for (int i = 0; i < labels.length; i++) {
             LinearLayout item = Ui.column(this);
             item.setGravity(Gravity.CENTER);
+            item.setMinimumHeight(Ui.dp(this, 48));
             ImageView icon = Ui.image(this, iconRes[i], Ui.MUTED);
             icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
             TextView label = Ui.text(this, labels[i], 11, Ui.MUTED, false);
@@ -109,11 +113,11 @@ public class MainActivity extends Activity {
             item.addView(label, labelLp);
             final int index = i;
             item.setClickable(true);
-            item.setFocusable(true);
-            item.setContentDescription(labels[i]);
+            Ui.accessibleButton(item, labels[i] + "标签页");
             item.setOnClickListener(v -> switchTab(index));
             tabViews[i] = label;
             tabIcons[i] = icon;
+            tabItems[i] = item;
             nav.addView(item, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         }
         root.addView(nav, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -146,8 +150,22 @@ public class MainActivity extends Activity {
         if (!stack.isEmpty()) stack.get(stack.size() - 1).onPause();
         stack.add(screen);
         render();
-        content.setAlpha(0f);
-        content.animate().alpha(1f).setDuration(140).start();
+        if (animationsEnabled()) {
+            content.setAlpha(0f);
+            content.animate().alpha(1f).setDuration(140).start();
+        } else {
+            content.setAlpha(1f);
+        }
+    }
+
+    /** 遵循系统“移除动画/动画时长缩放”无障碍设置。 */
+    private boolean animationsEnabled() {
+        try {
+            return android.provider.Settings.Global.getFloat(getContentResolver(),
+                    android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f) > 0f;
+        } catch (Exception e) {
+            return true;
+        }
     }
 
     public void pop() {
@@ -171,6 +189,7 @@ public class MainActivity extends Activity {
             boolean active = i == currentTab && stack.size() == 1;
             tabViews[i].setTextColor(active ? Ui.ACCENT : Ui.MUTED);
             tabIcons[i].setColorFilter(active ? Ui.ACCENT : Ui.MUTED);
+            tabItems[i].setSelected(active);
         }
         top.onResume();
     }
