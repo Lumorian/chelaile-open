@@ -57,7 +57,9 @@ public class FavoritesScreen extends Screen {
         JSONArray arr = app.favorites();
         if (arr.length() == 0) {
             LinearLayout card = Ui.card(host);
-            card.addView(Ui.text(host, "还没有关注任何线路", 15, Ui.TEXT, true));
+            TextView emptyTitle = Ui.text(host, "还没有关注任何线路", 15, Ui.TEXT, true);
+            Ui.heading(emptyTitle);
+            card.addView(emptyTitle);
             TextView sub = Ui.text(host, "打开一条线路，点右上角「收藏」，下次就能在这里一屏看完到站时间。", 12, Ui.MUTED, false);
             LinearLayout.LayoutParams lp = Ui.matchWrap();
             lp.topMargin = Ui.dp(host, 6);
@@ -78,6 +80,8 @@ public class FavoritesScreen extends Screen {
             String cityId = o.optString("cityId", app.cityId());
 
             LinearLayout card = Ui.card(host);
+            card.setMinimumHeight(Ui.dp(host, 48));
+            Ui.setRipple(card);
             LinearLayout row = Ui.row(host);
             LinearLayout left = Ui.column(host);
             left.addView(Ui.text(host, LineScreen.displayName(line), 18, Ui.TEXT, true));
@@ -96,32 +100,47 @@ public class FavoritesScreen extends Screen {
                         .setPositiveButton("取消关注", (d, w) -> {
                             app.removeFavorite(line.lineId, line.direction);
                             render();
+                            toast("已取消关注 " + LineScreen.displayName(line));
                         })
                         .setNegativeButton("保留", null)
                         .show();
                 return true;
             });
+            Ui.accessibleButton(card, favoriteDesc(line, "到站时间加载中"));
             list.addView(card);
             LinearLayout.LayoutParams lp = Ui.matchWrap();
             lp.bottomMargin = Ui.dp(host, 10);
             card.setLayoutParams(lp);
 
-            loadEta(line, cityId, eta);
+            loadEta(line, cityId, eta, card);
         }
     }
 
-    private void loadEta(Models.Line line, String cityId, TextView eta) {
+    private String favoriteDesc(Models.Line line, String etaText) {
+        String start = line.startSn == null ? "" : line.startSn;
+        String end = line.endSn == null ? "" : line.endSn;
+        return LineScreen.displayName(line)
+                + (start.isEmpty() && end.isEmpty() ? "" : "，从 " + (start.isEmpty() ? "起点" : start) + " 开往 " + (end.isEmpty() ? "终点" : end))
+                + "，" + etaText + "，点按查看线路，长按可取消关注";
+    }
+
+    private void loadEta(Models.Line line, String cityId, TextView eta, View card) {
         if (loading) return;
         app.run(() -> app.api.lineDetail(line.lineId, line.name, line.direction, "", "", line.name, 0, cityId),
                 detail -> {
                     if (detail == null) {
                         eta.setText("暂无数据");
+                        Ui.accessibleButton(card, favoriteDesc(line, "暂无数据"));
                         return;
                     }
                     String text = Format.primary(detail);
                     eta.setText(text);
                     eta.setTextColor(text.contains("分钟") || text.contains("站") ? Ui.GREEN : Ui.MUTED);
+                    Ui.accessibleButton(card, favoriteDesc(line, text));
                 },
-                error -> eta.setText("加载失败"));
+                error -> {
+                    eta.setText("加载失败");
+                    Ui.accessibleButton(card, favoriteDesc(line, "加载失败"));
+                });
     }
 }
