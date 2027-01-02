@@ -298,7 +298,8 @@ public class NearbyScreen extends Screen {
             lat = app.lat();
             lng = app.lng();
         }
-        app.run(() -> app.api.nearStations(lat, lng, cityForData()), result -> {
+        final String stationCityId = cityForData();
+        app.run(() -> app.api.nearStations(lat, lng, stationCityId), result -> {
             Models.NearStation hit = null;
             for (Models.NearStation st : result.stations) {
                 if (g.sId.equals(st.sId)) {
@@ -310,7 +311,7 @@ public class NearbyScreen extends Screen {
                 toast("该站点没有详情");
                 return;
             }
-            host.push(new StationScreen(host, hit.physicalStId, hit.sn.isEmpty() ? g.sn : hit.sn, cityForData()));
+            host.push(new StationScreen(host, hit.physicalStId, hit.sn.isEmpty() ? g.sn : hit.sn, stationCityId));
         }, error -> toast("打开站点失败：" + friendly(error)));
     }
 
