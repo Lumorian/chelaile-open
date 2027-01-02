@@ -518,6 +518,28 @@ public final class Models {
             }
             return n;
         }
+
+        /** 搜索结果只有 sId；取同 sId 中距离查询点最近的物理站 ID。 */
+        public String closestPhysicalStId(String sId) {
+            if (sId == null || sId.isEmpty()) return "";
+            NearStation best = null;
+            for (NearStation st : stations) {
+                if (st == null || !sId.equals(st.sId)) continue;
+                if (st.physicalStId == null || st.physicalStId.isEmpty()) continue;
+                if (best == null) {
+                    best = st;
+                    continue;
+                }
+                boolean stValid = st.distance >= 0;
+                boolean bestValid = best.distance >= 0;
+                if (stValid != bestValid) {
+                    if (stValid) best = st;
+                } else if (stValid && st.distance < best.distance) {
+                    best = st;
+                }
+            }
+            return best == null ? "" : best.physicalStId;
+        }
     }
 
     public static final class StationLine {

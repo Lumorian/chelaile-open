@@ -93,7 +93,7 @@ public class FavoritesScreen extends Screen {
             row.addView(eta);
             card.addView(row);
 
-            card.setOnClickListener(v -> host.push(new LineScreen(host, line, 0)));
+            card.setOnClickListener(v -> host.push(new LineScreen(host, line, 0, null, cityId)));
             card.setOnLongClickListener(v -> {
                 new AlertDialog.Builder(host)
                         .setTitle("取消关注 " + LineScreen.displayName(line) + "？")

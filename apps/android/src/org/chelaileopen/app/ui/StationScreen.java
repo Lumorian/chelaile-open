@@ -102,7 +102,7 @@ public class StationScreen extends Screen {
                 row.setMinimumHeight(Ui.dp(host, 48));
                 row.setClickable(true);
                 Ui.setRipple(row);
-                row.setOnClickListener(v -> host.push(new LineScreen(host, sl.line, sl.targetStation.order)));
+                row.setOnClickListener(v -> host.push(new LineScreen(host, sl.line, sl.targetStation.order, null, cityId)));
                 LinearLayout left = Ui.column(host);
                 left.addView(Ui.text(host, LineScreen.displayName(sl.line), 15, Ui.TEXT, true));
                 String dest = sl.line.endSn == null || sl.line.endSn.isEmpty() ? "" : "开往 " + sl.line.endSn;

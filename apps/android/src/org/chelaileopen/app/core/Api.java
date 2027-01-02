@@ -354,11 +354,28 @@ public class Api {
     }
 
     public Models.NearStations nearStations(double lat, double lng, String cityId) throws Exception {
+        return Models.NearStations.from(getJson("/api/bus/stop!nearPhysicalStns.action", nearStationsParams(lat, lng, cityId), false));
+    }
+
+    Map<String, String> nearStationsParams(double lat, double lng, String cityId) {
         Map<String, String> p = appParams(cityId);
         p.put("lat", String.valueOf(lat));
         p.put("lng", String.valueOf(lng));
+        p.put("geo_lat", String.valueOf(lat));
+        p.put("geo_lng", String.valueOf(lng));
         p.put("cityState", "2");
-        return Models.NearStations.from(getJson("/api/bus/stop!nearPhysicalStns.action", p, false));
+        return p;
+    }
+
+    /**
+     * 地名搜索的公交站只有 sId，站点详情只认 physicalStId。
+     * 以站点坐标为圆心查附近物理站，取同 sId 中最近的一个；同一 sId 在道路两侧可能有多个
+     * physicalStId，它们返回的站点详情都包含同一个物理站组。
+     */
+    public String resolvePhysicalStId(String sId, double lat, double lng, String cityId) throws Exception {
+        if (sId == null || sId.isEmpty()) return "";
+        Models.NearStations near = nearStations(lat, lng, cityId);
+        return near == null ? "" : near.closestPhysicalStId(sId);
     }
 
     public Models.Detail lineDetail(String lineId, String lineName, int direction, String stationName,
@@ -427,32 +444,54 @@ public class Api {
 
     /** 官方地名搜索：POI + 公交站 + 相关线路。参数名必须是 key。 */
     public Models.PlaceSearch searchPlaces(String key) throws Exception {
+        return searchPlaces(key, null);
+    }
+
+    /** 指定搜索所属城市，保证后续站点详情查询与搜索结果处于同一城市。 */
+    public Models.PlaceSearch searchPlaces(String key, String cityId) throws Exception {
+        return Models.PlaceSearch.from(getJson("/api/bus/query!encryptedNSearch.action", placeSearchParams(key, cityId), false));
+    }
+
+    Map<String, String> placeSearchParams(String key, String cityId) {
         Map<String, String> p = baseParams();
+        if (cityId != null && !cityId.isEmpty()) p.put("cityId", cityId);
         p.put("key", key == null ? "" : key.trim());
-        return Models.PlaceSearch.from(getJson("/api/bus/query!encryptedNSearch.action", p, false));
+        return p;
     }
 
     /** 首站发车时刻表（发车时间功能）。没有数据时返回空对象。 */
-    public Models.Timetable depTimeTable(String lineId, String lineName, int direction, int targetOrder) throws Exception {
+    public Models.Timetable depTimeTable(String lineId, String lineName, int direction, int targetOrder, String cityId) throws Exception {
+        return Models.Timetable.from(getJson("/api/bus/line!depTimeTable.action",
+                depTimeTableParams(lineId, lineName, direction, targetOrder, cityId), false));
+    }
+
+    Map<String, String> depTimeTableParams(String lineId, String lineName, int direction, int targetOrder, String cityId) {
         Map<String, String> p = baseParams();
+        if (cityId != null && !cityId.isEmpty()) p.put("cityId", cityId);
         p.put("lineId", lineId);
         p.put("lineName", lineName);
         p.put("direction", String.valueOf(direction));
         p.put("targetOrder", String.valueOf(targetOrder));
-        return Models.Timetable.from(getJson("/api/bus/line!depTimeTable.action", p, false));
+        return p;
     }
 
     /** 线路简介（票价/运营时间/里程），失败时返回空字符串。 */
-    public String lineSummary(String lineId, String lineName, int direction) {
+    public String lineSummary(String lineId, String lineName, int direction, String cityId) {
         try {
-            Map<String, String> p = baseParams();
-            p.put("lineId", lineId);
-            p.put("lineName", lineName);
-            p.put("direction", String.valueOf(direction));
-            JSONObject data = getJson("/api/bus/line!summary.action", p, false);
+            JSONObject data = getJson("/api/bus/line!summary.action",
+                    lineSummaryParams(lineId, lineName, direction, cityId), false);
             return data == null ? "" : Models.str(data, "lineSummary");
         } catch (Exception e) {
             return "";
         }
+    }
+
+    Map<String, String> lineSummaryParams(String lineId, String lineName, int direction, String cityId) {
+        Map<String, String> p = baseParams();
+        if (cityId != null && !cityId.isEmpty()) p.put("cityId", cityId);
+        p.put("lineId", lineId);
+        p.put("lineName", lineName);
+        p.put("direction", String.valueOf(direction));
+        return p;
     }
 }

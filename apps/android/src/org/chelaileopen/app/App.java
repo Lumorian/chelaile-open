@@ -26,6 +26,7 @@ import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -45,6 +46,7 @@ public class App extends Application {
     public Api api;
     public Handler main;
     public ExecutorService io;
+    public ExecutorService routeIo;
     public HistoryStore history;
 
     /** 附近线路显示方式：0=默认分开显示，1=只显示一个方向，2=合并同一线路上下行。 */
@@ -55,7 +57,10 @@ public class App extends Application {
     private static final int PLATFORM_CACHE_MAX = 256;
     private static final long PLATFORM_CACHE_TTL_MS = 12L * 60L * 60L * 1000L;
 
+    private final Object cacheLock = new Object();
     private final Map<String, List<Models.Line>> lineCache = new HashMap<>();
+    private long lineCacheEpoch;
+    private final Map<String, LineLoad> lineLoads = new HashMap<>();
     private final Map<String, PlatformLinesEntry> platformLineCache =
             new LinkedHashMap<String, PlatformLinesEntry>(16, 0.75f, true) {
                 @Override
@@ -64,6 +69,29 @@ public class App extends Application {
                 }
             };
     private List<Models.City> cityCache;
+
+    private static final class LineLoad {
+        final CountDownLatch done = new CountDownLatch(1);
+        List<Models.Line> result;
+        Exception error;
+
+        void complete(List<Models.Line> result, Exception error) {
+            this.result = result;
+            this.error = error;
+            done.countDown();
+        }
+
+        List<Models.Line> await() throws Exception {
+            try {
+                done.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new Exception(e);
+            }
+            if (error != null) throw error;
+            return result;
+        }
+    }
 
     private static final class PlatformLinesEntry {
         final Set<String> lineIds;
@@ -90,6 +118,9 @@ public class App extends Application {
         prefs = getSharedPreferences("chelaile", MODE_PRIVATE);
         main = new Handler(Looper.getMainLooper());
         io = Executors.newFixedThreadPool(3);
+        // 路线推荐会逐条线路请求站序，且会被后续点击取代；独立线程池避免占满 io 后
+        // 把站点详情、搜索等短请求排到慢请求后面。
+        routeIo = Executors.newCachedThreadPool();
         history = new HistoryStore(this);
 
         String userId = prefs.getString("userId", null);
@@ -155,7 +186,10 @@ public class App extends Application {
     public void setCity(String cityId, String cityName) {
         prefs.edit().putString("cityId", cityId).putString("cityName", cityName).apply();
         api.setCity(cityId);
-        lineCache.clear();
+        synchronized (cacheLock) {
+            lineCache.clear();
+            lineCacheEpoch++;
+        }
     }
 
     public void setGeo(double lat, double lng) {
@@ -199,29 +233,42 @@ public class App extends Application {
     /** 最近一次拉到的站台线路集合缓存；站台方向不常变，避免每次刷新都请求站点详情。 */
     public Set<String> cachedPlatformLines(String cityId, String physicalStId) {
         String key = cityId + "|" + physicalStId;
-        PlatformLinesEntry entry = platformLineCache.get(key);
-        if (entry == null) return null;
-        if (System.currentTimeMillis() - entry.fetchedAt > PLATFORM_CACHE_TTL_MS) {
-            platformLineCache.remove(key);
-            return null;
+        synchronized (cacheLock) {
+            PlatformLinesEntry entry = platformLineCache.get(key);
+            if (entry == null) return null;
+            if (System.currentTimeMillis() - entry.fetchedAt > PLATFORM_CACHE_TTL_MS) {
+                platformLineCache.remove(key);
+                return null;
+            }
+            return entry.lineIds;
         }
-        return entry.lineIds;
     }
 
     public void cachePlatformLines(String cityId, String physicalStId, Set<String> lineIds) {
         String key = cityId + "|" + physicalStId;
-        if (lineIds == null || lineIds.isEmpty()) {
-            // 空结果通常是瞬时失败或无数据，不写入缓存，让后续刷新继续重试。
-            platformLineCache.remove(key);
-            return;
+        synchronized (cacheLock) {
+            if (lineIds == null || lineIds.isEmpty()) {
+                // 空结果通常是瞬时失败或无数据，不写入缓存，让后续刷新继续重试。
+                platformLineCache.remove(key);
+                return;
+            }
+            Set<String> copy = Collections.unmodifiableSet(new HashSet<>(lineIds));
+            platformLineCache.put(key, new PlatformLinesEntry(copy, System.currentTimeMillis()));
         }
-        Set<String> copy = Collections.unmodifiableSet(new HashSet<>(lineIds));
-        platformLineCache.put(key, new PlatformLinesEntry(copy, System.currentTimeMillis()));
     }
 
     /** 统一的后台任务入口：结果回主线程。 */
     public <T> void run(Callable<T> task, Done<T> done, Fail fail) {
-        io.execute(() -> {
+        execute(io, task, done, fail);
+    }
+
+    /** 路线推荐的专用入口：不与 io 共享线程，连续点击时最新请求也能立即开始。 */
+    public <T> void runRoute(Callable<T> task, Done<T> done, Fail fail) {
+        execute(routeIo, task, done, fail);
+    }
+
+    private <T> void execute(ExecutorService pool, Callable<T> task, Done<T> done, Fail fail) {
+        pool.execute(() -> {
             try {
                 T value = task.call();
                 if (done != null) main.post(() -> done.ok(value));
@@ -243,45 +290,85 @@ public class App extends Application {
         return new File(getCacheDir(), "lines_" + cityId + ".json");
     }
 
-    /** 城市线路表：内存 → 24h 文件缓存 → 网络。 */
+    /** 城市线路表：内存 → 24h 文件缓存 → 网络。同城并发请求复用同一个在途加载，网络期间不持有缓存锁。 */
     public List<Models.Line> linesForCity(String cityId) throws Exception {
-        List<Models.Line> mem = lineCache.get(cityId);
-        if (mem != null) return mem;
-        File f = linesFile(cityId);
-        if (f.exists() && System.currentTimeMillis() - f.lastModified() < 24L * 3600 * 1000) {
-            try {
-                String text = new String(java.nio.file.Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
-                JSONArray arr = new JSONArray(text);
-                List<Models.Line> list = new ArrayList<>();
-                for (int i = 0; i < arr.length(); i++) list.add(Models.Line.from(arr.optJSONObject(i)));
-                if (!list.isEmpty()) {
-                    lineCache.put(cityId, list);
-                    return list;
+        LineLoad load;
+        long loadEpoch = 0;
+        boolean owner = false;
+        synchronized (cacheLock) {
+            List<Models.Line> mem = lineCache.get(cityId);
+            if (mem != null) return mem;
+            load = lineLoads.get(cityId);
+            if (load == null) {
+                File f = linesFile(cityId);
+                if (f.exists() && System.currentTimeMillis() - f.lastModified() < 24L * 3600 * 1000) {
+                    try {
+                        String text = new String(java.nio.file.Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
+                        JSONArray arr = new JSONArray(text);
+                        List<Models.Line> cached = new ArrayList<>();
+                        for (int i = 0; i < arr.length(); i++) cached.add(Models.Line.from(arr.optJSONObject(i)));
+                        if (!cached.isEmpty()) {
+                            lineCache.put(cityId, cached);
+                            return cached;
+                        }
+                    } catch (Exception ignored) {
+                    }
                 }
-            } catch (Exception ignored) {
+                load = new LineLoad();
+                lineLoads.put(cityId, load);
+                loadEpoch = lineCacheEpoch;
+                owner = true;
             }
         }
-        List<Models.Line> list = api.cityLines(cityId);
-        JSONArray arr = new JSONArray();
+        if (!owner) return load.await();
+        boolean completed = false;
         try {
-            for (Models.Line l : list) {
-                JSONObject o = new JSONObject();
-                o.put("lineId", l.lineId);
-                o.put("name", l.name);
-                o.put("startSn", l.startSn);
-                o.put("endSn", l.endSn);
-                o.put("firstTime", l.firstTime);
-                o.put("lastTime", l.lastTime);
-                o.put("direction", l.direction);
-                arr.put(o);
+            List<Models.Line> list = api.cityLines(cityId);
+            if (list == null) list = new ArrayList<>();
+            // 空结果通常是瞬时失败或无数据，不写入缓存，让后续搜索继续重试。
+            if (!list.isEmpty()) {
+                JSONArray arr = new JSONArray();
+                try {
+                    for (Models.Line l : list) {
+                        JSONObject o = new JSONObject();
+                        o.put("lineId", l.lineId);
+                        o.put("name", l.name);
+                        o.put("startSn", l.startSn);
+                        o.put("endSn", l.endSn);
+                        o.put("firstTime", l.firstTime);
+                        o.put("lastTime", l.lastTime);
+                        o.put("direction", l.direction);
+                        arr.put(o);
+                    }
+                    File outFile = linesFile(cityId);
+                    try (FileOutputStream out = new FileOutputStream(outFile)) {
+                        out.write(arr.toString().getBytes(StandardCharsets.UTF_8));
+                    }
+                } catch (Exception ignored) {
+                }
+                synchronized (cacheLock) {
+                    // setCity() 期间清空缓存后，旧的在途下载不能在结束时把缓存又填回去。
+                    if (lineCacheEpoch == loadEpoch) lineCache.put(cityId, list);
+                }
             }
-            try (FileOutputStream out = new FileOutputStream(f)) {
-                out.write(arr.toString().getBytes(StandardCharsets.UTF_8));
+            load.complete(list, null);
+            completed = true;
+            return list;
+        } catch (Exception e) {
+            load.complete(null, e);
+            completed = true;
+            throw e;
+        } catch (Error e) {
+            // 释放等待同一城市的线程，避免它们永久挂在 await() 上。
+            load.complete(null, new Exception(e));
+            completed = true;
+            throw e;
+        } finally {
+            if (!completed) load.complete(null, new Exception("线路加载异常中止"));
+            synchronized (cacheLock) {
+                if (lineLoads.get(cityId) == load) lineLoads.remove(cityId);
             }
-        } catch (Exception ignored) {
         }
-        lineCache.put(cityId, list);
-        return list;
     }
 
     public List<Models.Line> searchLines(String keyword, String cityId) throws Exception {
