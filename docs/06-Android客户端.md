@@ -4,12 +4,12 @@
 > 目标应用为「车来了」Android 7.6.8（com.ygkj.chelaile.standard，versionCode 436），本项目与之无官方关联。
 
 - **包名**：org.chelaileopen.app
-- **版本**：0.3.2（versionCode 7）
+- **版本**：0.3.3（versionCode 8）
 - **最低系统**：Android 7.0（API 24）
 - **编译/目标**：API 34
 - **语言**：Java 11（无 Kotlin、无 AndroidX、无第三方依赖）
-- **构建产物**：apps/android/build/chelaile-open-0.3.2.apk（约 85 KB）
-- **仓库发布 APK**：release/chelaile-open-0.3.2.apk
+- **构建产物**：apps/android/build/chelaile-open-0.3.3.apk（约 109 KB）
+- **仓库发布 APK**：release/chelaile-open-0.3.3.apk
 
 ## 1. 功能
 
@@ -81,10 +81,15 @@ build-tools;34.0.0 的 d8 8.2.2 对匿名内部类存在已知崩溃（NullPoint
     export ANDROID_SDK_ROOT=$HOME/android-sdk
     cd apps/android
     ./build.sh
-    # 输出 build/chelaile-open-0.3.2.apk
+    # 输出 build/chelaile-open-0.3.3.apk
 
-    adb install -r build/chelaile-open-0.3.2.apk
+    adb install -r build/chelaile-open-0.3.3.apk
     adb shell am start -n org.chelaileopen.app/.MainActivity
+
+宿主 JVM 逻辑测试（需先完成上面的构建）：
+
+    bash ../../tests/android/nearby-direction.sh
+    bash ../../tests/android/search-station.sh
 
 构建脚本的执行链：
 
@@ -116,13 +121,15 @@ build-tools;34.0.0 的 d8 8.2.2 对匿名内部类存在已知崩溃（NullPoint
     │   ├── drawable/ic_stat_bus.xml      通知栏小图标
     │   └── values/{strings,colors,styles}.xml
     └── src/org/chelaileopen/app/
-        ├── App.java                      Application 单例、prefs、线程池、线路表缓存、收藏
+        ├── App.java                      Application 单例、prefs、线程池（含路线推荐线程池）、线路表缓存、收藏
         ├── MainActivity.java             四 Tab + 页面栈 + 权限结果转发（含安装权限）
         ├── UpdateProvider.java           更新 APK 的校验、暂存与临时读取 ContentProvider
         ├── core/
         │   ├── Api.java                  H5 + App 双参数网关（GET、剥壳、状态码、AES 解密、动态补全、更新下载）
         │   ├── Crypto.java               MD5 / AES-256-ECB（Android JCE）
         │   ├── Models.java               线上 JSON → 领域对象（含 Release 版本/资产校验）
+        │   ├── SearchFlow.java           搜索流程纯逻辑：目标解析、坐标转换、请求防乱序、站点打开
+        │   ├── CityBinding.java          页面数据绑定加载时城市
         │   ├── Format.java               ETA/距离/运营时间/时刻表文案
         │   └── Geo.java                  WGS-84 / GCJ-02 / BD-09 转换与 haversine
         ├── data/
@@ -271,7 +278,7 @@ ReminderService 是 dataSync 类型前台服务：
 
 首次启动自动请求定位权限（精确/近似）；授权后定位、反查城市并自动切换。拒绝定位仍可手动选城市或点“定位”重试。通知权限不在启动时请求，首次设置到站提醒时再请求，避免和定位权限弹窗竞争。
 
-## 7. 验证清单（2026-11-09，Android 14 x86_64 模拟器，0.3.0；文案已按 0.3.2 去除 AI 味后的界面统一）
+## 7. 验证清单（2026-11-09，Android 14 x86_64 模拟器，0.3.0；文案已按 0.3.3 去除 AI 味后的界面统一）
 
 | 项目 | 结果 |
 | --- | --- |
@@ -299,6 +306,8 @@ ReminderService 是 dataSync 类型前台服务：
 | 推荐下车站 | ✅ 线路页出现“推荐乘车”卡，横向时间轴四惠枢纽站橙点 + “下车站” |
 
 0.3.2 重新从零构建与 apksigner 校验通过；JVM 离线更新单测通过（版本比较、资产/摘要校验、拒绝草稿/预发布/错名资产），未重新运行模拟器端到端测试。
+
+0.3.3 从零构建与 apksigner 校验通过（签名与 0.3.2 一致，versionCode 8）；`npm test` 175 通过 / 0 失败 / 5 跳过；`SearchStationTest`、`NearbyDirectionTest` 通过；未重新运行模拟器端到端测试。
 
 ## 8. 已知限制
 
