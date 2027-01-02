@@ -17,6 +17,7 @@ import android.widget.TextView;
 
 import org.chelaileopen.app.MainActivity;
 import org.chelaileopen.app.R;
+import org.chelaileopen.app.core.CityBinding;
 import org.chelaileopen.app.core.Format;
 import org.chelaileopen.app.core.Geo;
 import org.chelaileopen.app.core.Models;
@@ -101,7 +102,7 @@ public class LineScreen extends Screen {
         this.preferStationName = preferStationName;
         this.alightOrder = Math.max(0, alightOrder);
         this.alightName = alightName == null ? "" : alightName;
-        this.cityId = cityId == null || cityId.isEmpty() ? app.cityId() : cityId;
+        this.cityId = CityBinding.or(cityId, app.cityId());
     }
 
     @Override
@@ -721,7 +722,7 @@ public class LineScreen extends Screen {
         final String lineName = line.name;
         final int direction = line.direction;
         final int order = d.targetOrder;
-        app.run(() -> app.api.depTimeTable(lineId, lineName, direction, order), tt -> {
+        app.run(() -> app.api.depTimeTable(lineId, lineName, direction, order, cityId), tt -> {
             timetable = tt;
             renderTimetable();
         }, error -> {
@@ -803,7 +804,7 @@ public class LineScreen extends Screen {
         final String lineId = line.lineId;
         final String lineName = line.name;
         final int direction = line.direction;
-        app.run(() -> app.api.lineSummary(lineId, lineName, direction), text -> {
+        app.run(() -> app.api.lineSummary(lineId, lineName, direction, cityId), text -> {
             summary = text == null ? "" : text.trim();
             if (summary.isEmpty()) return;
             summaryBox.removeAllViews();

@@ -9,6 +9,7 @@ import android.widget.TextView;
 
 import org.chelaileopen.app.App;
 import org.chelaileopen.app.MainActivity;
+import org.chelaileopen.app.core.CityBinding;
 import org.chelaileopen.app.core.Format;
 import org.chelaileopen.app.core.Geo;
 import org.chelaileopen.app.core.Models;
@@ -33,7 +34,7 @@ public class NearbyScreen extends Screen {
     private boolean locating;
 
     private Models.NearLines currentNear;
-    private String dataCityId;
+    private final CityBinding dataCity = new CityBinding();
     private final Map<String, Models.NearStation> nearestBySid = new HashMap<>();
     private String nearestGeoKey = "";
     private final Set<String> pendingPlatforms = new HashSet<>();
@@ -225,7 +226,7 @@ public class NearbyScreen extends Screen {
                 nearestGeoKey = loaded.geoKey;
             }
             currentNear = loaded.near;
-            dataCityId = cityId;
+            dataCity.loaded(cityId);
             cityView.setText(app.cityName() + " 附近");
             updatedView.setText("更新于 " + Format.nowClock());
             render(currentNear);
@@ -432,7 +433,7 @@ public class NearbyScreen extends Screen {
     }
 
     private String cityForData() {
-        return dataCityId != null && !dataCityId.isEmpty() ? dataCityId : app.cityId();
+        return dataCity.city(app.cityId());
     }
 
     private void resolvePlatformLines(final String cityId, final Models.NearStation st) {
