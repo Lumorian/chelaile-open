@@ -526,7 +526,17 @@ public final class Models {
             for (NearStation st : stations) {
                 if (st == null || !sId.equals(st.sId)) continue;
                 if (st.physicalStId == null || st.physicalStId.isEmpty()) continue;
-                if (best == null || st.distance < best.distance) best = st;
+                if (best == null) {
+                    best = st;
+                    continue;
+                }
+                boolean stValid = st.distance >= 0;
+                boolean bestValid = best.distance >= 0;
+                if (stValid != bestValid) {
+                    if (stValid) best = st;
+                } else if (stValid && st.distance < best.distance) {
+                    best = st;
+                }
             }
             return best == null ? "" : best.physicalStId;
         }

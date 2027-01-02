@@ -32,6 +32,8 @@ public class SearchScreen extends Screen {
     private int stationRequestSeq;
     private Models.PlaceSearch lastPlaces;
     private String placeCityId;
+    private String resultCityId;
+    private String recommendCityId;
     private final Map<String, String> physicalStIdCache = new HashMap<>();
 
     public SearchScreen(MainActivity host) {
@@ -118,6 +120,9 @@ public class SearchScreen extends Screen {
         if (results != null) results.removeAllViews();
         lastPlaces = null;
         placeCityId = null;
+        resultCityId = null;
+        recommendCityId = null;
+        stationRequestSeq++;
     }
 
     private void updateModeStyles() {
@@ -136,6 +141,7 @@ public class SearchScreen extends Screen {
         }
         if (searching || recommending) return;
         searching = true;
+        stationRequestSeq++;
         hint.setText("正在搜索「" + kw + "」…");
         if (placeMode) {
             final String cityId = app.cityId();
@@ -143,6 +149,7 @@ public class SearchScreen extends Screen {
                 searching = false;
                 lastPlaces = places;
                 placeCityId = cityId;
+                resultCityId = cityId;
                 if (places == null || places.count() == 0) {
                     hint.setText("没有找到「" + kw + "」相关的地点或公交站");
                     results.removeAllViews();
@@ -160,6 +167,7 @@ public class SearchScreen extends Screen {
         final String cityId = app.cityId();
         app.run(() -> app.searchLines(kw, cityId), lines -> {
             searching = false;
+            resultCityId = cityId;
             hint.setText("在 " + app.cityName() + " 找到 " + lines.size() + " 条线路");
             renderLines(lines);
         }, error -> {
@@ -247,7 +255,8 @@ public class SearchScreen extends Screen {
         LinearLayout card = Ui.card(host);
         card.setClickable(true);
         Ui.setRipple(card);
-        card.setOnClickListener(v -> host.push(new LineScreen(host, line, 0)));
+        final String cityId = resultCityId != null && !resultCityId.isEmpty() ? resultCityId : app.cityId();
+        card.setOnClickListener(v -> host.push(new LineScreen(host, line, 0, null, cityId)));
         LinearLayout row = Ui.row(host);
         TextView name = Ui.text(host, LineScreen.displayName(line), 17, Ui.TEXT, true);
         row.addView(name, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -279,14 +288,17 @@ public class SearchScreen extends Screen {
             return;
         }
         // 搜索结果属于发起搜索时的城市，别被随后完成的定位切换带偏。
-        final String cityId = placeCityId != null && !placeCityId.isEmpty() ? placeCityId : app.cityId();
+        final String cityId = placeCityId != null && !placeCityId.isEmpty()
+                ? placeCityId
+                : (resultCityId != null && !resultCityId.isEmpty() ? resultCityId : app.cityId());
+        stationRequestSeq++;
         final String key = cityId + "|" + sId;
         String cached = physicalStIdCache.get(key);
         if (cached != null && !cached.isEmpty()) {
             if (visible) host.push(new StationScreen(host, cached, name, cityId));
             return;
         }
-        final int request = ++stationRequestSeq;
+        final int request = stationRequestSeq;
         toast("正在打开「" + name + "」…");
         app.run(() -> app.api.resolvePhysicalStId(sId, lat, lng, cityId), physicalId -> {
             if (!visible || request != stationRequestSeq) return;
@@ -317,8 +329,10 @@ public class SearchScreen extends Screen {
     private void recommend(Target target) {
         if (recommending) return;
         recommending = true;
+        stationRequestSeq++;
         hint.setText("正在查找从当前位置到「" + target.name + "」的乘车方案…");
         final String cityId = app.cityId();
+        recommendCityId = cityId;
         final double olat = app.lat(), olng = app.lng();
         app.run(() -> {
             Models.NearLines origin = app.api.nearLines(olat, olng, cityId);
@@ -436,7 +450,10 @@ public class SearchScreen extends Screen {
             LinearLayout card = Ui.card(host);
             card.setClickable(true);
             Ui.setRipple(card);
-            card.setOnClickListener(v -> host.push(new LineScreen(host, o.line, o.boardOrder, o.boardName, o.alightOrder, o.alightName)));
+            card.setOnClickListener(v -> {
+                String cityId = recommendCityId != null && !recommendCityId.isEmpty() ? recommendCityId : app.cityId();
+                host.push(new LineScreen(host, o.line, o.boardOrder, o.boardName, o.alightOrder, o.alightName, cityId));
+            });
             LinearLayout top = Ui.row(host);
             top.addView(Ui.text(host, LineScreen.displayName(o.line), 17, Ui.TEXT, true), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             top.addView(Ui.chip(host, "直达", Ui.ACCENT_DIM, Ui.ACCENT));

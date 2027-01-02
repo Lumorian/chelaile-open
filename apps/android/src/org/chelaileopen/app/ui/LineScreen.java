@@ -33,6 +33,7 @@ import java.util.Map;
 public class LineScreen extends Screen {
     private final Models.Line line;
     private int targetOrder;
+    private final String cityId;
     private String preferStationName;
     private boolean preferApplied;
     /** 推荐方案的下车站（0 表示不是从推荐卡进入）。 */
@@ -76,21 +77,31 @@ public class LineScreen extends Screen {
     private final Map<String, Integer> lastSeen = new HashMap<>();
 
     public LineScreen(MainActivity host, Models.Line line, int targetOrder) {
-        super(host);
-        this.line = line;
-        this.targetOrder = Math.max(0, targetOrder);
+        this(host, line, targetOrder, null, 0, "", null);
     }
 
     public LineScreen(MainActivity host, Models.Line line, int targetOrder, String preferStationName) {
-        this(host, line, targetOrder);
-        this.preferStationName = preferStationName;
+        this(host, line, targetOrder, preferStationName, 0, "", null);
+    }
+
+    public LineScreen(MainActivity host, Models.Line line, int targetOrder, String preferStationName, String cityId) {
+        this(host, line, targetOrder, preferStationName, 0, "", cityId);
     }
 
     public LineScreen(MainActivity host, Models.Line line, int targetOrder, String preferStationName,
                       int alightOrder, String alightName) {
-        this(host, line, targetOrder, preferStationName);
+        this(host, line, targetOrder, preferStationName, alightOrder, alightName, null);
+    }
+
+    public LineScreen(MainActivity host, Models.Line line, int targetOrder, String preferStationName,
+                      int alightOrder, String alightName, String cityId) {
+        super(host);
+        this.line = line;
+        this.targetOrder = Math.max(0, targetOrder);
+        this.preferStationName = preferStationName;
         this.alightOrder = Math.max(0, alightOrder);
         this.alightName = alightName == null ? "" : alightName;
+        this.cityId = cityId == null || cityId.isEmpty() ? app.cityId() : cityId;
     }
 
     @Override
@@ -302,7 +313,6 @@ public class LineScreen extends Screen {
     private void refresh() {
         if (loading) return;
         loading = true;
-        final String cityId = app.cityId();
         final int order = targetOrder;
         final Models.Stop target = stopAt(order);
         String stationName = target == null ? "" : target.sn;
@@ -849,14 +859,14 @@ public class LineScreen extends Screen {
     }
 
     private void toggleFavorite() {
-        app.toggleFavorite(line, app.cityId());
+        app.toggleFavorite(line, cityId);
         renderFavoriteButton();
         toast(app.isFavorite(line.lineId) ? "已加入关注" : "已取消关注");
     }
 
     private void switchDirection() {
         toast("正在查找反向线路…");
-        final String cityId = app.cityId();
+        final String cityId = this.cityId;
         final String name = line.name;
         final String start = line.startSn;
         final String end = line.endSn;
@@ -881,7 +891,7 @@ public class LineScreen extends Screen {
                 Models.Stop s = stopAt(nearestOrder(detail));
                 if (s != null) station = s.sn;
             }
-            host.push(new LineScreen(host, reverse, 0, station));
+            host.push(new LineScreen(host, reverse, 0, station, cityId));
         }, error -> toast("查找反向线路失败：" + friendly(error)));
     }
 
@@ -965,7 +975,7 @@ public class LineScreen extends Screen {
         intent.putExtra(ReminderService.EXTRA_STATION_NAME, s.sn);
         intent.putExtra(ReminderService.EXTRA_ADVANCE, advance);
         intent.putExtra(ReminderService.EXTRA_KIND, kind);
-        intent.putExtra(ReminderService.EXTRA_CITY_ID, app.cityId());
+        intent.putExtra(ReminderService.EXTRA_CITY_ID, cityId);
         if (android.os.Build.VERSION.SDK_INT >= 26) host.startForegroundService(intent);
         else host.startService(intent);
         if (ReminderService.KIND_ALIGHT.equals(kind)) {

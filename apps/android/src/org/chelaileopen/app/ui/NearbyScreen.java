@@ -33,6 +33,7 @@ public class NearbyScreen extends Screen {
     private boolean locating;
 
     private Models.NearLines currentNear;
+    private String dataCityId;
     private final Map<String, Models.NearStation> nearestBySid = new HashMap<>();
     private String nearestGeoKey = "";
     private final Set<String> pendingPlatforms = new HashSet<>();
@@ -224,6 +225,7 @@ public class NearbyScreen extends Screen {
                 nearestGeoKey = loaded.geoKey;
             }
             currentNear = loaded.near;
+            dataCityId = cityId;
             cityView.setText(app.cityName() + " 附近");
             updatedView.setText("更新于 " + Format.nowClock());
             render(currentNear);
@@ -296,7 +298,7 @@ public class NearbyScreen extends Screen {
             lat = app.lat();
             lng = app.lng();
         }
-        app.run(() -> app.api.nearStations(lat, lng, app.cityId()), result -> {
+        app.run(() -> app.api.nearStations(lat, lng, cityForData()), result -> {
             Models.NearStation hit = null;
             for (Models.NearStation st : result.stations) {
                 if (g.sId.equals(st.sId)) {
@@ -308,7 +310,7 @@ public class NearbyScreen extends Screen {
                 toast("该站点没有详情");
                 return;
             }
-            host.push(new StationScreen(host, hit.physicalStId, hit.sn.isEmpty() ? g.sn : hit.sn, app.cityId()));
+            host.push(new StationScreen(host, hit.physicalStId, hit.sn.isEmpty() ? g.sn : hit.sn, cityForData()));
         }, error -> toast("打开站点失败：" + friendly(error)));
     }
 
@@ -358,7 +360,7 @@ public class NearbyScreen extends Screen {
         LinearLayout row = Ui.row(host);
         row.setClickable(true);
         Ui.setRipple(row);
-        row.setOnClickListener(v -> host.push(new LineScreen(host, n.line, n.targetStation.order)));
+        row.setOnClickListener(v -> host.push(new LineScreen(host, n.line, n.targetStation.order, null, cityForData())));
 
         LinearLayout left = Ui.column(host);
         TextView name = Ui.text(host, n.line.name, 15, Ui.TEXT, true);
@@ -390,7 +392,7 @@ public class NearbyScreen extends Screen {
             LinearLayout row = Ui.row(host);
             row.setClickable(true);
             Ui.setRipple(row);
-            row.setOnClickListener(v -> host.push(new LineScreen(host, n.line, n.targetStation.order)));
+            row.setOnClickListener(v -> host.push(new LineScreen(host, n.line, n.targetStation.order, null, cityForData())));
             LinearLayout left = Ui.column(host);
             String dest = n.line.endSn == null || n.line.endSn.isEmpty() ? "方向 " + (i + 1) : "开往 " + n.line.endSn;
             left.addView(Ui.text(host, dest, 13, Ui.MUTED, false));
@@ -417,8 +419,8 @@ public class NearbyScreen extends Screen {
         Models.NearStation nearest = nearestBySid.get(g.sId);
         Set<String> platformIds = null;
         if (nearest != null && nearest.physicalStId != null && !nearest.physicalStId.isEmpty()) {
-            platformIds = app.cachedPlatformLines(app.cityId(), nearest.physicalStId);
-            if (platformIds == null) resolvePlatformLines(app.cityId(), nearest);
+            platformIds = app.cachedPlatformLines(cityForData(), nearest.physicalStId);
+            if (platformIds == null) resolvePlatformLines(cityForData(), nearest);
         }
         for (Map.Entry<String, List<Models.NearLine>> e : grouped.entrySet()) {
             Models.NearLine chosen = NearbyDirection.pickDirection(e.getValue(), platformIds);
@@ -426,6 +428,10 @@ public class NearbyScreen extends Screen {
             renderedSingleChoice.put(g.sId + "|" + e.getKey(), NearbyDirection.choiceKey(chosen));
         }
         return out;
+    }
+
+    private String cityForData() {
+        return dataCityId != null && !dataCityId.isEmpty() ? dataCityId : app.cityId();
     }
 
     private void resolvePlatformLines(final String cityId, final Models.NearStation st) {
