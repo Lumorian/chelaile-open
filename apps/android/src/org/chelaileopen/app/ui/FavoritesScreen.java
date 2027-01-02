@@ -58,14 +58,14 @@ public class FavoritesScreen extends Screen {
         if (arr.length() == 0) {
             LinearLayout card = Ui.card(host);
             card.addView(Ui.text(host, "还没有关注任何线路", 15, Ui.TEXT, true));
-            TextView sub = Ui.text(host, "打开一条线路，点右上角「☆ 收藏」，下次就能在这里一屏看完到站时间。", 12, Ui.MUTED, false);
+            TextView sub = Ui.text(host, "打开一条线路，点右上角「收藏」，下次就能在这里一屏看完到站时间。", 12, Ui.MUTED, false);
             LinearLayout.LayoutParams lp = Ui.matchWrap();
             lp.topMargin = Ui.dp(host, 6);
             card.addView(sub, lp);
             list.addView(card);
             return;
         }
-        hint.setText("共 " + arr.length() + " 条 · 长按可取消关注 · 进入后自动刷新");
+        hint.setText("共 " + arr.length() + " 条，长按可取消关注，进入后自动刷新");
         for (int i = 0; i < arr.length(); i++) {
             JSONObject o = arr.optJSONObject(i);
             if (o == null) continue;

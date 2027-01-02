@@ -4,16 +4,19 @@ import android.app.AlertDialog;
 import android.content.Intent;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
 import org.chelaileopen.app.MainActivity;
+import org.chelaileopen.app.R;
 import org.chelaileopen.app.core.Format;
 import org.chelaileopen.app.core.Geo;
 import org.chelaileopen.app.core.Models;
@@ -51,7 +54,8 @@ public class LineScreen extends Screen {
     private LinearLayout root;
     private TextView nameView;
     private TextView directionView;
-    private TextView metaView;
+    private FlowLayout metaFlow;
+    private Ui.IconButton favButton;
     private TextView etaView;
     private TextView etaSubView;
     private LinearLayout etaCard;
@@ -161,9 +165,9 @@ public class LineScreen extends Screen {
         LinearLayout top = Ui.row(host);
         nameView = Ui.text(host, displayName(line), 26, Ui.TEXT, true);
         top.addView(nameView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        TextView fav = Ui.button(host, app.isFavorite(line.lineId) ? "★ 已收藏" : "☆ 收藏", Ui.SURFACE2,
-                app.isFavorite(line.lineId) ? Ui.ORANGE : Ui.MUTED, v -> toggleFavorite((TextView) v));
-        top.addView(fav);
+        favButton = Ui.iconButton(host, R.drawable.ic_nav_star, "收藏", Ui.SURFACE2, Ui.MUTED, 18, v -> toggleFavorite());
+        renderFavoriteButton();
+        top.addView(favButton);
         card.addView(top);
 
         directionView = Ui.text(host, directionText(), 14, Ui.TEXT, false);
@@ -171,10 +175,11 @@ public class LineScreen extends Screen {
         dLp.topMargin = Ui.dp(host, 6);
         card.addView(directionView, dLp);
 
-        metaView = Ui.text(host, metaText(), 12, Ui.MUTED, false);
+        metaFlow = Ui.flow(host);
         LinearLayout.LayoutParams mLp = Ui.matchWrap();
         mLp.topMargin = Ui.dp(host, 4);
-        card.addView(metaView, mLp);
+        card.addView(metaFlow, mLp);
+        renderMetaChips(line, null);
 
         planBox = Ui.column(host);
         planBox.setBackground(Ui.round(Ui.ACCENT_DIM, Ui.dp(host, 10)));
@@ -187,8 +192,8 @@ public class LineScreen extends Screen {
         LinearLayout actions = Ui.row(host);
         LinearLayout.LayoutParams aLp = Ui.matchWrap();
         aLp.topMargin = Ui.dp(host, 12);
-        TextView swap = Ui.button(host, "⇄ 换向", Ui.SURFACE2, Ui.TEXT, v -> switchDirection());
-        TextView remind = Ui.button(host, "⏰ 到站提醒", Ui.ACCENT_DIM, Ui.ACCENT, v -> showReminderDialog());
+        Ui.IconButton swap = Ui.iconButton(host, R.drawable.ic_swap, "换向", Ui.SURFACE2, Ui.TEXT, 18, v -> switchDirection());
+        Ui.IconButton remind = Ui.iconButton(host, R.drawable.ic_bell, "到站提醒", Ui.ACCENT_DIM, Ui.ACCENT, 18, v -> showReminderDialog());
         LinearLayout.LayoutParams r1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         r1.rightMargin = Ui.dp(host, 8);
         actions.addView(swap, r1);
@@ -204,12 +209,25 @@ public class LineScreen extends Screen {
         return s + "  →  " + e;
     }
 
-    private String metaText() {
+    private void renderMetaChips(Models.Line l, Models.Detail d) {
+        metaFlow.removeAllViews();
         List<String> parts = new ArrayList<>();
-        if (!line.firstTime.isEmpty() || !line.lastTime.isEmpty()) parts.add("首末班 " + line.firstTime + "-" + line.lastTime);
-        if (!line.price.isEmpty()) parts.add("票价 " + line.price);
-        if (line.stationsNum > 0) parts.add(line.stationsNum + " 站");
-        return String.join(" · ", parts);
+        if (l != null) {
+            if (!l.firstTime.isEmpty() || !l.lastTime.isEmpty()) {
+                parts.add("首末班 " + l.firstTime + "-" + l.lastTime);
+            }
+            if (!l.price.isEmpty()) parts.add("票价 " + l.price);
+        }
+        int stops = d != null && !d.stops.isEmpty() ? d.stops.size() : (l != null ? l.stationsNum : 0);
+        if (stops > 0) parts.add(stops + " 站");
+        for (String part : parts) metaFlow.addView(Ui.chip(host, part, Ui.SURFACE2, Ui.MUTED));
+    }
+
+    private void renderFavoriteButton() {
+        boolean fav = app.isFavorite(line.lineId);
+        favButton.setLabel(fav ? "已收藏" : "收藏");
+        favButton.setIconTint(fav ? R.drawable.ic_star_filled : R.drawable.ic_nav_star,
+                fav ? Ui.ORANGE : Ui.MUTED);
     }
 
     @Override
@@ -375,15 +393,8 @@ public class LineScreen extends Screen {
         Models.Line l = d.line != null && !d.line.name.isEmpty() ? d.line : line;
         nameView.setText(displayName(l));
         directionView.setText((l.startSn == null ? "" : l.startSn) + "  →  " + (l.endSn == null ? "" : l.endSn));
-        String meta = metaText();
-        if (d.line != null) {
-            List<String> parts = new ArrayList<>();
-            if (!d.line.firstTime.isEmpty() || !d.line.lastTime.isEmpty()) parts.add("首末班 " + d.line.firstTime + "-" + d.line.lastTime);
-            if (!d.line.price.isEmpty()) parts.add("票价 " + d.line.price);
-            if (!d.stops.isEmpty()) parts.add(d.stops.size() + " 站");
-            meta = String.join(" · ", parts);
-        }
-        metaView.setText(meta);
+        metaFlow.removeAllViews();
+        renderMetaChips(l, d);
 
         etaCard.setVisibility(View.VISIBLE);
         etaView.setText(Format.primary(d));
@@ -399,8 +410,8 @@ public class LineScreen extends Screen {
         if (passed && !d.depDesc.isEmpty() && !sub.contains(d.depDesc)) sub.add(d.depDesc);
         if (d.depIntervalM > 0) sub.add("发车间隔约 " + d.depIntervalM + " 分钟");
         if (!d.preArrivalTime.isEmpty()) sub.add("预计 " + d.preArrivalTime);
-        etaSubView.setText(String.join(" · ", sub));
-        updatedView.setText("更新于 " + Format.nowClock() + (d.realData ? " · 实时" : " · 非实时（参考发车信息）"));
+        etaSubView.setText(String.join("，", sub));
+        updatedView.setText("更新于 " + Format.nowClock() + (d.realData ? "，实时" : "，参考发车信息"));
 
         refreshPlanCard(d);
         renderBuses(d);
@@ -422,7 +433,7 @@ public class LineScreen extends Screen {
             return;
         }
         planBox.setVisibility(View.VISIBLE);
-        planBox.addView(Ui.text(host, "推荐乘车 · 在 " + board.sn + " 上车", 12, Ui.ACCENT, true));
+        planBox.addView(Ui.text(host, "推荐乘车：在 " + board.sn + " 上车", 12, Ui.ACCENT, true));
         TextView body = Ui.text(host, "乘 " + Math.max(1, alightOrder - targetOrder) + " 站，在 " + alight.sn + " 下车", 13, Ui.TEXT, false);
         LinearLayout.LayoutParams lp = Ui.matchWrap();
         lp.topMargin = Ui.dp(host, 3);
@@ -474,15 +485,11 @@ public class LineScreen extends Screen {
             tlp.topMargin = Ui.dp(host, 2);
             left.addView(Ui.text(host, detailText, 12, Ui.MUTED, false), tlp);
             if (!b.timeStr.isEmpty()) {
-                left.addView(Ui.text(host, "定位时间 " + b.timeStr + (b.speed > 0 ? " · " + b.speed + " km/h" : ""), 11, Ui.FAINT, false));
+                left.addView(Ui.text(host, "定位时间 " + b.timeStr + (b.speed > 0 ? "，" + b.speed + " km/h" : ""), 11, Ui.FAINT, false));
             }
             row.addView(left, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             busesBox.addView(row, lp);
         }
-        TextView note = Ui.text(host, "时间轴中的 🚌 表示车辆当前所在位置（下一站之前）", 11, Ui.FAINT, false);
-        LinearLayout.LayoutParams nlp = Ui.matchWrap();
-        nlp.topMargin = Ui.dp(host, 8);
-        busesBox.addView(note, nlp);
     }
 
     private void renderTimeline(Models.Detail d) {
@@ -492,16 +499,28 @@ public class LineScreen extends Screen {
         head.addView(Ui.chip(host, "共 " + d.stops.size() + " 站", Ui.SURFACE2, Ui.MUTED));
         timelineBox.addView(head);
 
-        TextView legend = Ui.text(host, "左右滑动查看全部站点 · 点站点可设置上下车提醒\n"
-                + "灰点=已过站 · 深蓝点=车辆下一站 · 绿点=你在这 · 橙点=下车站 · 浅蓝=未到 · 🚌=车辆位置", 11, Ui.FAINT, false);
-        LinearLayout.LayoutParams llp = Ui.matchWrap();
-        llp.topMargin = Ui.dp(host, 4);
-        timelineBox.addView(legend, llp);
+        TextView legendHint = Ui.text(host, "左右滑动查看站点，点击站点设置上下车提醒", 11, Ui.MUTED, false);
+        LinearLayout.LayoutParams lhlp = Ui.matchWrap();
+        lhlp.topMargin = Ui.dp(host, 4);
+        timelineBox.addView(legendHint, lhlp);
+
+        FlowLayout legend = Ui.flow(host);
+        LinearLayout.LayoutParams lgLp = Ui.matchWrap();
+        lgLp.topMargin = Ui.dp(host, 6);
+        timelineBox.addView(legend, lgLp);
+        legend.addView(legendDot("已过站", Ui.DOT_PASSED));
+        legend.addView(legendDot("车辆下一站", Ui.ACCENT));
+        legend.addView(legendDot("你在这", Ui.GREEN));
+        legend.addView(legendDot("下车站", Ui.ORANGE));
+        legend.addView(legendDot("未到", Ui.DOT_FUTURE));
+        legend.addView(legendIcon(R.drawable.ic_bus, "车辆位置", Ui.ACCENT));
 
         Models.Bus bus = Format.nearestBus(d);
         int nearest = nearestOrder(d);
-        final int cellWidth = Ui.dp(host, 96);
-        final int cellHeight = Ui.dp(host, 158);
+        final int cellWidth = Ui.dp(host, 120);
+        final float scale = Math.max(1f, Ui.fontScale());
+        final int markerHeight = Math.round(Ui.dp(host, 18) * scale);
+        final int nameHeight = Math.round(Ui.dp(host, 38) * scale);
 
         HorizontalScrollView scroller = new HorizontalScrollView(host);
         scroller.setHorizontalScrollBarEnabled(false);
@@ -519,8 +538,8 @@ public class LineScreen extends Screen {
             boolean isNearest = st.order == nearest;
             boolean isAlight = alightOrder > 0 && st.order == alightOrder;
             if (isNearest) focusIndex = index;
-            View cell = timelineCell(st, passed, busNext, isNearest, isAlight, bus);
-            track.addView(cell, new LinearLayout.LayoutParams(cellWidth, cellHeight));
+            View cell = timelineCell(st, passed, busNext, isNearest, isAlight, bus, markerHeight, nameHeight);
+            track.addView(cell, new LinearLayout.LayoutParams(cellWidth, ViewGroup.LayoutParams.WRAP_CONTENT));
             index++;
         }
         if (bus != null && bus.order > 0) {
@@ -542,37 +561,32 @@ public class LineScreen extends Screen {
     }
 
     /** 横向时间轴的单个站点格：站名、轨道圆点、状态标签。 */
-    private View timelineCell(Models.Stop s, boolean passed, boolean busNext, boolean nearest, boolean alight, Models.Bus bus) {
+    private View timelineCell(Models.Stop s, boolean passed, boolean busNext, boolean nearest, boolean alight,
+                              Models.Bus bus, int markerHeight, int nameHeight) {
         LinearLayout cell = Ui.column(host);
         cell.setGravity(Gravity.CENTER_HORIZONTAL);
         cell.setPadding(Ui.dp(host, 2), Ui.dp(host, 4), Ui.dp(host, 2), Ui.dp(host, 2));
         Ui.setRipple(cell);
         cell.setOnClickListener(v -> showStationReminderDialog(s));
 
-        String topText = " ";
-        int topColor = Ui.FAINT;
+        LinearLayout topRow = Ui.row(host);
+        topRow.setGravity(Gravity.CENTER);
         if (busNext) {
             double dist = bus == null ? -1 : (bus.distanceToSc > 0 ? bus.distanceToSc : bus.distanceToWaitStn);
-            topText = dist > 0 ? "🚌 距 " + Geo.formatDistance((int) dist) : "🚌 即将到站";
-            topColor = Ui.ACCENT;
+            addCellMarker(topRow, R.drawable.ic_bus,
+                    dist > 0 ? "距 " + Geo.formatDistance((int) dist) : "即将到站", Ui.ACCENT);
         } else if (nearest) {
-            topText = "📍 你在这";
-            topColor = Ui.GREEN;
+            addCellMarker(topRow, R.drawable.ic_nav_nearby, "你在这", Ui.GREEN);
         } else if (alight) {
-            topText = "🎯 下车站";
-            topColor = Ui.ORANGE;
+            addCellMarker(topRow, R.drawable.ic_flag, "下车站", Ui.ORANGE);
         }
-        TextView top = Ui.text(host, topText, 10, topColor, true);
-        top.setGravity(Gravity.CENTER);
-        top.setSingleLine(true);
-        top.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        cell.addView(top, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(host, 18)));
+        cell.addView(topRow, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, markerHeight));
 
         TextView name = Ui.text(host, s.sn, 12, passed ? Ui.FAINT : Ui.TEXT, nearest || busNext);
         name.setGravity(Gravity.CENTER);
         name.setMaxLines(2);
         name.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        cell.addView(name, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(host, 38)));
+        cell.addView(name, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, nameHeight));
 
         FrameLayout rail = new FrameLayout(host);
         View line = new View(host);
@@ -591,19 +605,13 @@ public class LineScreen extends Screen {
         cell.addView(rail, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(host, 26)));
 
         if (nearest) {
-            String dist = nearestDistance > 0 ? " · " + Geo.formatDistance(nearestDistance) : "";
-            TextView chip = Ui.chip(host, "你在这" + dist, Ui.ACCENT_DIM, Ui.GREEN);
-            chip.setSingleLine(true);
-            chip.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            cell.addView(chip, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            String dist = nearestDistance > 0 ? Geo.formatDistance(nearestDistance) : "";
+            String label = dist.isEmpty() ? "你在这" : "你在这（" + dist + "）";
+            cell.addView(timelineChip(label, Ui.ACCENT_DIM, Ui.GREEN));
         } else if (busNext) {
-            TextView chip = Ui.chip(host, "车辆下一站", Ui.ACCENT_DIM, Ui.ACCENT);
-            chip.setSingleLine(true);
-            cell.addView(chip);
+            cell.addView(timelineChip("车辆下一站", Ui.ACCENT_DIM, Ui.ACCENT));
         } else if (alight) {
-            TextView chip = Ui.chip(host, "下车站", Ui.SURFACE2, Ui.ORANGE);
-            chip.setSingleLine(true);
-            cell.addView(chip);
+            cell.addView(timelineChip("下车站", Ui.SURFACE2, Ui.ORANGE));
         } else {
             cell.addView(Ui.text(host, " ", 10, Ui.FAINT, false));
         }
@@ -776,7 +784,7 @@ public class LineScreen extends Screen {
         etaView.setTextColor(Ui.ACCENT);
         String sub = etaSubView.getText().toString();
         if (!sub.contains("首站发车预测")) {
-            etaSubView.setText(sub.isEmpty() ? "首站发车预测" : sub + " · 首站发车预测");
+            etaSubView.setText(sub.isEmpty() ? "首站发车预测" : sub + "，首站发车预测");
         }
     }
 
@@ -799,12 +807,51 @@ public class LineScreen extends Screen {
         });
     }
 
-    private void toggleFavorite(TextView button) {
+    private View legendDot(String label, int color) {
+        LinearLayout item = Ui.row(host);
+        View dot = new View(host);
+        dot.setBackground(Ui.round(color, Ui.dp(host, 4)));
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(Ui.dp(host, 8), Ui.dp(host, 8));
+        dlp.rightMargin = Ui.dp(host, 5);
+        item.addView(dot, dlp);
+        item.addView(Ui.text(host, label, 11, Ui.MUTED, false));
+        return item;
+    }
+
+    private View legendIcon(int resId, String label, int color) {
+        LinearLayout item = Ui.row(host);
+        ImageView icon = Ui.image(host, resId, color);
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(Ui.dp(host, 13), Ui.dp(host, 13));
+        ilp.rightMargin = Ui.dp(host, 4);
+        item.addView(icon, ilp);
+        item.addView(Ui.text(host, label, 11, Ui.MUTED, false));
+        return item;
+    }
+
+    private TextView timelineChip(String label, int bg, int fg) {
+        TextView chip = Ui.chip(host, label, bg, fg);
+        chip.setGravity(Gravity.CENTER);
+        chip.setSingleLine(false);
+        chip.setMaxWidth(Ui.dp(host, 112));
+        return chip;
+    }
+
+    private void addCellMarker(LinearLayout row, int iconRes, String label, int color) {
+        ImageView icon = Ui.image(host, iconRes, color);
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(Ui.dp(host, 11), Ui.dp(host, 11));
+        ilp.rightMargin = Ui.dp(host, 3);
+        row.addView(icon, ilp);
+        TextView text = Ui.text(host, label, 10, color, true);
+        text.setSingleLine(true);
+        text.setEllipsize(TextUtils.TruncateAt.END);
+        text.setMaxWidth(Ui.dp(host, 96));
+        row.addView(text, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
+    private void toggleFavorite() {
         app.toggleFavorite(line, app.cityId());
-        boolean fav = app.isFavorite(line.lineId);
-        button.setText(fav ? "★ 已收藏" : "☆ 收藏");
-        button.setTextColor(fav ? Ui.ORANGE : Ui.MUTED);
-        toast(fav ? "已加入关注" : "已取消关注");
+        renderFavoriteButton();
+        toast(app.isFavorite(line.lineId) ? "已加入关注" : "已取消关注");
     }
 
     private void switchDirection() {
@@ -862,7 +909,7 @@ public class LineScreen extends Screen {
                 "取消当前提醒"
         };
         new AlertDialog.Builder(host)
-                .setTitle("提醒 · " + s.sn)
+                .setTitle("提醒：" + s.sn)
                 .setItems(items, (dialog, which) -> {
                     if (which == 5) {
                         cancelReminder();

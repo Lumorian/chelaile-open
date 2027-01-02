@@ -108,9 +108,9 @@ public class ReminderService extends Service {
         PendingIntent stopPi = PendingIntent.getService(this, 1, stop, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         String text;
         if (KIND_ALIGHT.equals(kind)) {
-            text = "准备在「" + stationName + "」下车 · 提前 " + advance + " 站提醒";
+            text = "准备在「" + stationName + "」下车，提前 " + advance + " 站提醒";
         } else if (advance <= 0) {
-            text = "车辆到站时提醒你 · 「" + stationName + "」";
+            text = "车辆到站时提醒你：「" + stationName + "」";
         } else {
             text = "到「" + stationName + "」前 " + advance + " 站提醒";
         }
