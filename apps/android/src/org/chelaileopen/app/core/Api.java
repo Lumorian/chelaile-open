@@ -361,6 +361,17 @@ public class Api {
         return Models.NearStations.from(getJson("/api/bus/stop!nearPhysicalStns.action", p, false));
     }
 
+    /**
+     * 地名搜索的公交站只有 sId，站点详情只认 physicalStId。
+     * 以站点坐标为圆心查附近物理站，取同 sId 中最近的一个；同一 sId 在道路两侧可能有多个
+     * physicalStId，它们返回的站点详情都包含同一个物理站组。
+     */
+    public String resolvePhysicalStId(String sId, double lat, double lng, String cityId) throws Exception {
+        if (sId == null || sId.isEmpty()) return "";
+        Models.NearStations near = nearStations(lat, lng, cityId);
+        return near == null ? "" : near.closestPhysicalStId(sId);
+    }
+
     public Models.Detail lineDetail(String lineId, String lineName, int direction, String stationName,
                                     String nextStationName, String lineNo, int targetOrder, String cityId) throws Exception {
         Map<String, String> p = baseParams();

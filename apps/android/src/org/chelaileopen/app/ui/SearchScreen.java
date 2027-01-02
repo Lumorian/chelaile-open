@@ -26,8 +26,10 @@ public class SearchScreen extends Screen {
     private TextView placeTab;
     private boolean searching;
     private boolean recommending;
+    private boolean openingStation;
     private boolean placeMode;
     private Models.PlaceSearch lastPlaces;
+    private final Map<String, String> physicalStIdCache = new HashMap<>();
 
     public SearchScreen(MainActivity host) {
         super(host);
@@ -177,7 +179,7 @@ public class SearchScreen extends Screen {
                 int dist = Geo.distance(app.lat(), app.lng(), wgs[0], wgs[1]);
                 String sub = poi.address.isEmpty() ? poi.sn : poi.address;
                 if (!poi.sn1Tag.isEmpty()) sub = poi.sn1Tag + " · " + sub;
-                renderPlaceCard(poi.title(), sub, dist, "地点", wgs[0], wgs[1], poi.title());
+                renderPlaceCard(poi.title(), sub, dist, "地点", wgs[0], wgs[1], poi.title(), null);
             }
         }
         if (!places.stations.isEmpty()) {
@@ -186,8 +188,10 @@ public class SearchScreen extends Screen {
                 Models.PlaceStation st = places.stations.get(i);
                 double[] sw = gpsToWgs(st.lat, st.lng, st.gpsType);
                 int dist = Geo.distance(app.lat(), app.lng(), sw[0], sw[1]);
-                String sub = st.stopNum > 0 ? st.stopNum + " 条线路经过" : "公交站";
-                renderPlaceCard(st.sn, sub, dist, "公交站", sw[0], sw[1], st.sn);
+                String sub = st.stopNum > 0
+                        ? st.stopNum + " 条线路经过 · 点击查看"
+                        : "点击查看经过本站的线路";
+                renderPlaceCard(st.sn, sub, dist, "公交站", sw[0], sw[1], st.sn, st);
             }
         }
     }
@@ -201,11 +205,15 @@ public class SearchScreen extends Screen {
     }
 
     private void renderPlaceCard(String title, String subtitle, int distance, String kind,
-                                 double lat, double lng, String name) {
+                                 double lat, double lng, String name, Models.PlaceStation station) {
         LinearLayout card = Ui.card(host);
         card.setClickable(true);
         Ui.setRipple(card);
-        card.setOnClickListener(v -> recommend(new Target(name, lat, lng)));
+        if (station != null) {
+            card.setOnClickListener(v -> openStation(station.sId, name, lat, lng));
+        } else {
+            card.setOnClickListener(v -> recommend(new Target(name, lat, lng, "")));
+        }
         LinearLayout top = Ui.row(host);
         top.addView(Ui.text(host, title, 16, Ui.TEXT, true), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         if (distance >= 0) top.addView(Ui.chip(host, Geo.formatDistance(distance), Ui.SURFACE2, Ui.MUTED));
@@ -214,6 +222,15 @@ public class SearchScreen extends Screen {
         LinearLayout.LayoutParams lp = Ui.matchWrap();
         lp.topMargin = Ui.dp(host, 4);
         card.addView(sub, lp);
+        if (station != null) {
+            TextView route = Ui.text(host, "从当前位置到这里 →", 12, Ui.ACCENT, true);
+            route.setClickable(true);
+            route.setFocusable(true);
+            route.setPadding(0, Ui.dp(host, 6), 0, 0);
+            route.setOnClickListener(v ->
+                    recommend(new Target(name, lat, lng, station.sId == null ? "" : station.sId)));
+            card.addView(route, Ui.matchWrap());
+        }
         LinearLayout.LayoutParams clp = Ui.matchWrap();
         clp.bottomMargin = Ui.dp(host, 10);
         results.addView(card, clp);
@@ -245,6 +262,37 @@ public class SearchScreen extends Screen {
     private void renderLines(List<Models.Line> lines) {
         results.removeAllViews();
         for (Models.Line line : lines) renderLineCard(line, null);
+    }
+
+    /** 搜索结果转站点详情：先按站点坐标把 sId 换成 physicalStId，再复用附近页的站点详情。 */
+    private void openStation(String sId, String sn, double lat, double lng) {
+        final String name = sn == null ? "" : sn;
+        if (sId == null || sId.isEmpty()) {
+            toast("该站点没有详情");
+            return;
+        }
+        if (openingStation) return;
+        final String cityId = app.cityId();
+        final String key = cityId + "|" + sId;
+        String cached = physicalStIdCache.get(key);
+        if (cached != null && !cached.isEmpty()) {
+            host.push(new StationScreen(host, cached, name, cityId));
+            return;
+        }
+        openingStation = true;
+        toast("正在打开「" + name + "」…");
+        app.run(() -> app.api.resolvePhysicalStId(sId, lat, lng, cityId), physicalId -> {
+            openingStation = false;
+            if (physicalId == null || physicalId.isEmpty()) {
+                toast("没有找到该站点的线路信息");
+                return;
+            }
+            physicalStIdCache.put(key, physicalId);
+            host.push(new StationScreen(host, physicalId, name, cityId));
+        }, error -> {
+            openingStation = false;
+            toast("打开站点失败：" + friendly(error));
+        });
     }
 
     private void recommend(Target target) {
@@ -344,11 +392,20 @@ public class SearchScreen extends Screen {
                 : "找到 " + options.size() + " 条从当前位置到「" + target.name + "」的直达方案");
         TextView back = Ui.button(host, "← 返回搜索结果", Ui.SURFACE2, Ui.ACCENT, v -> renderPlaces(lastPlaces));
         results.addView(back, Ui.matchWrap());
+        if (target.isStation()) {
+            TextView stationBtn = Ui.button(host, "查看「" + target.name + "」经过的全部线路", Ui.ACCENT_DIM, Ui.ACCENT,
+                    v -> openStation(target.sId, target.name, target.lat, target.lng));
+            LinearLayout.LayoutParams sbp = Ui.matchWrap();
+            sbp.topMargin = Ui.dp(host, 8);
+            results.addView(stationBtn, sbp);
+        }
         section("从当前位置到「" + target.name + "」");
         if (options == null || options.isEmpty()) {
             LinearLayout card = Ui.card(host);
             card.addView(Ui.text(host, "暂未找到直达公交方案", 16, Ui.TEXT, true));
-            TextView sub = Ui.text(host, "可能是附近站点或目的地周边线路没有重叠。可以换一个更具体的地点名，或先在「附近」页查看当前站点的全部线路。", 12, Ui.MUTED, false);
+            TextView sub = Ui.text(host, target.isStation()
+                    ? "可以点上方按钮查看「" + target.name + "」经过的全部公交线路与实时到站，也可以换一个更具体的地点名。"
+                    : "可能是附近站点或目的地周边线路没有重叠。可以换一个更具体的地点名，或先在「附近」页查看当前站点的全部线路。", 12, Ui.MUTED, false);
             LinearLayout.LayoutParams lp = Ui.matchWrap();
             lp.topMargin = Ui.dp(host, 6);
             card.addView(sub, lp);
@@ -391,11 +448,17 @@ public class SearchScreen extends Screen {
         final String name;
         final double lat;
         final double lng;
+        final String sId;
 
-        Target(String name, double lat, double lng) {
+        Target(String name, double lat, double lng, String sId) {
             this.name = name;
             this.lat = lat;
             this.lng = lng;
+            this.sId = sId == null ? "" : sId;
+        }
+
+        boolean isStation() {
+            return !sId.isEmpty();
         }
     }
 
