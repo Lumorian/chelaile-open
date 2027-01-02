@@ -9,7 +9,12 @@
     export ANDROID_SDK_ROOT=$HOME/android-sdk
     cd apps/android
     ./build.sh
-    adb install -r build/chelaile-open-0.3.2.apk
+    adb install -r build/chelaile-open-0.3.3.apk
+
+宿主 JVM 逻辑测试（先完成上面的构建，仍在 apps/android 目录）：
+
+    bash ../../tests/android/nearby-direction.sh
+    bash ../../tests/android/search-station.sh
 
 模拟器：
 

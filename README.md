@@ -18,7 +18,7 @@
   <img alt="license" src="https://img.shields.io/badge/license-MIT-blue.svg" />
   <img alt="android" src="https://img.shields.io/badge/Android-7.0%2B-3DDC84.svg" />
   <img alt="web pwa" src="https://img.shields.io/badge/Web-PWA-5A67D8.svg" />
-  <img alt="version" src="https://img.shields.io/badge/version-0.3.2-3B82F6.svg" />
+  <img alt="version" src="https://img.shields.io/badge/version-0.3.3-3B82F6.svg" />
   <img alt="dependencies" src="https://img.shields.io/badge/runtime%20deps-0-brightgreen.svg" />
 </p>
 
@@ -30,7 +30,7 @@
 
 交付形态有两端：
 
-- **Android APK**：无 Gradle、无 AndroidX、无 Kotlin、无第三方运行时依赖，一个约 82 KB 的 APK 直接调用线上网关；
+- **Android APK**：无 Gradle、无 AndroidX、无 Kotlin、无第三方运行时依赖，一个约 109 KB 的 APK 直接调用线上网关；
 - **Web 端 / PWA**：手机浏览器优先，支持 iOS Safari“添加到主屏幕”、持久化定位与使用状态、服务端 Web Push 后台到站提醒，无需 Mac 或开发者账号即可发布。
 
 Android 端提供附近线路、搜索、线路详情、发车时刻表、换向、收藏、上下车提醒、本机历史到站；Web 端提供同类核心实时公交功能与提醒。两端均无广告、无登录、无埋点。
@@ -88,17 +88,17 @@ TypeScript protocol/server/web 现同时作为 Web 端的协议层、BFF 与前�
 
 仓库内附构建好的 APK：
 
-    release/chelaile-open-0.3.2.apk
+    release/chelaile-open-0.3.3.apk
 
-- 大小：86,591 字节
-- SHA-256：1b2e11557778990951e22080ef686521813fdd94e99719cd14d1d775c6913490
-- GitHub Releases：https://github.com/Lumorian/chelaile-open/releases/tag/v0.3.2
+- 大小：111,982 字节
+- SHA-256：5ec8ee21fec7c437e903628b499ea4353001c16fab393737fe36187373330111
+- GitHub Releases：https://github.com/Lumorian/chelaile-open/releases/tag/v0.3.3
 - 最低系统：Android 7.0（API 24）
 - 目标 SDK：34
 
 安装：
 
-    adb install -r release/chelaile-open-0.3.2.apk
+    adb install -r release/chelaile-open-0.3.3.apk
     adb shell am start -n org.chelaileopen.app/.MainActivity
 
 首次启动会请求定位权限；授权后自动定位并匹配城市。通知权限不在启动时请求，首次设置到站提醒时再请求。拒绝定位仍可手动选城市。
@@ -124,7 +124,7 @@ APK 使用仓库内的 debug keystore 签名，只适合本地测试。正式分
     export ANDROID_SDK_ROOT=$HOME/android-sdk
     cd apps/android
     ./build.sh
-    # 产物：build/chelaile-open-0.3.2.apk
+    # 产物：build/chelaile-open-0.3.3.apk
 
 脚本依次执行 aapt2 compile/link、javac、d8、zipalign、apksigner。首次运行会自动生成 keystore/debug.keystore。
 
@@ -223,7 +223,7 @@ npm start
 | [docs/02-协议参考.md](docs/02-协议参考.md) | 端点、参数、响应、加密签名、错误码、curl 示例 |
 | [docs/03-架构与实现.md](docs/03-架构与实现.md) | TypeScript 协议层/BFF/Web 的架构与数据流 |
 | [docs/04-合规与免责.md](docs/04-合规与免责.md) | 法律边界、抓取频率、数据归属、侵权处理 |
-| [docs/05-路线图与已知问题.md](docs/05-路线图与已知问题.md) | Android 0.3.2 状态、已知问题与后续计划 |
+| [docs/05-路线图与已知问题.md](docs/05-路线图与已知问题.md) | Android 0.3.3 状态、已知问题与后续计划 |
 | [docs/06-Android客户端.md](docs/06-Android客户端.md) | Android 架构、构建、协议、时间轴/时刻表/提醒/坐标、验证清单 |
 | [docs/07-web-pwa.md](docs/07-web-pwa.md) | Web / PWA 功能、本地运行、HTTPS 与 VPS 部署、iOS 通知限制、提醒接口 |
 
